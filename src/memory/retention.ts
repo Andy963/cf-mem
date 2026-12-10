@@ -1,7 +1,8 @@
 import { embedTexts } from "../ai/embedding";
-import type { Env, Primitive } from "../env";
-import { chunkArray } from "../utils";
+import type { Env } from "../env";
+import { chunkArray, readPositiveIntEnv } from "../utils";
 import type { ProjectScope } from "../project";
+import { parseSegmentVectorMetadataJson } from "./schema";
 
 const DELETE_BATCH_SIZE = 100;
 const DEFAULT_RETENTION_DAYS = 90;
@@ -25,22 +26,17 @@ interface SegmentCandidate {
   logical_bytes: number;
 }
 
-function positiveInt(value: string | undefined, fallback: number): number {
-  const parsed = Number(value);
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
-}
-
 function retentionMillis(env: Env): number {
-  return positiveInt(env.RAW_MEMORY_RETENTION_DAYS, DEFAULT_RETENTION_DAYS) * 24 * 60 * 60 * 1000;
+  return readPositiveIntEnv(env.RAW_MEMORY_RETENTION_DAYS, DEFAULT_RETENTION_DAYS) * 24 * 60 * 60 * 1000;
 }
 
 function maxBytes(env: Env): number {
-  return positiveInt(env.RAW_MEMORY_MAX_BYTES_PER_PROJECT, DEFAULT_MAX_BYTES_PER_PROJECT);
+  return readPositiveIntEnv(env.RAW_MEMORY_MAX_BYTES_PER_PROJECT, DEFAULT_MAX_BYTES_PER_PROJECT);
 }
 
 function targetBytes(env: Env): number {
   return Math.min(
-    positiveInt(env.RAW_MEMORY_TARGET_BYTES_PER_PROJECT, DEFAULT_TARGET_BYTES_PER_PROJECT),
+    readPositiveIntEnv(env.RAW_MEMORY_TARGET_BYTES_PER_PROJECT, DEFAULT_TARGET_BYTES_PER_PROJECT),
     maxBytes(env),
   );
 }
@@ -168,23 +164,6 @@ async function failDeletionJobs(db: D1Database, jobIds: string[], error: unknown
   }
 }
 
-function restoreVectorMetadata(metadataJson: unknown): Record<string, Primitive> | undefined {
-  if (typeof metadataJson !== "string") return undefined;
-  try {
-    const metadata = JSON.parse(metadataJson) as Record<string, unknown>;
-    const projected: Record<string, Primitive> = {};
-    for (const key of ["project_id", "session_id", "tape", "kind", "chat_id", "user_id", "category", "workspace_id"]) {
-      const value = metadata[key];
-      if (typeof value === "string" && value) projected[key] = value;
-      if (typeof value === "number" && Number.isFinite(value)) projected[key] = value;
-      if (typeof value === "boolean") projected[key] = value;
-    }
-    return Object.keys(projected).length > 0 ? projected : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 async function restoreActiveSegmentVector(env: Env, projectId: string, resourceId: string): Promise<void> {
   const row = await env.DB.prepare(
     "SELECT text, metadata_json FROM memory_segments WHERE project_id = ? AND id = ? AND deletion_state = 'active'",
@@ -196,7 +175,7 @@ async function restoreActiveSegmentVector(env: Env, projectId: string, resourceI
     id: resourceId,
     namespace: `project:${projectId}`,
     values: vector,
-    metadata: restoreVectorMetadata(row.metadata_json),
+    metadata: parseSegmentVectorMetadataJson(row.metadata_json),
   }]);
 }
 

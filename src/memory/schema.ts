@@ -145,11 +145,24 @@ function normalizeSearchFilter(value: unknown): Record<string, Primitive> {
   return normalized;
 }
 
-function buildVectorMetadata(metadata?: Record<string, unknown>): Record<string, Primitive> | undefined {
+const SEGMENT_VECTOR_METADATA_KEYS = [
+  "project_id",
+  "session_id",
+  "tape",
+  "kind",
+  "chat_id",
+  "user_id",
+  "category",
+  "workspace_id",
+] as const;
+
+export function projectSegmentVectorMetadata(
+  metadata?: Record<string, unknown>,
+): Record<string, Primitive> | undefined {
   if (!metadata) return undefined;
 
   const projected: Record<string, Primitive> = {};
-  for (const key of ["project_id", "session_id", "tape", "kind", "chat_id", "user_id", "category", "workspace_id"]) {
+  for (const key of SEGMENT_VECTOR_METADATA_KEYS) {
     const value = metadata[key];
     if (typeof value === "string" && value) projected[key] = value;
     if (typeof value === "number" && Number.isFinite(value)) projected[key] = value;
@@ -157,6 +170,25 @@ function buildVectorMetadata(metadata?: Record<string, unknown>): Record<string,
   }
 
   return Object.keys(projected).length > 0 ? projected : undefined;
+}
+
+export function parseSegmentVectorMetadataJson(
+  metadataJson: unknown,
+  overrides?: Record<string, unknown>,
+): Record<string, Primitive> | undefined {
+  let parsedMetadata: Record<string, unknown> = {};
+  if (typeof metadataJson === "string") {
+    try {
+      const parsed = JSON.parse(metadataJson);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        parsedMetadata = parsed as Record<string, unknown>;
+      }
+    } catch {
+      parsedMetadata = {};
+    }
+  }
+  const source = overrides ? { ...parsedMetadata, ...overrides } : parsedMetadata;
+  return projectSegmentVectorMetadata(source);
 }
 
 async function sha256Hex(input: string): Promise<string> {
@@ -325,7 +357,7 @@ export const defaultMemorySchema: MemoryShapeAdapter = {
           namespace: projectScope.namespace,
           sessionId,
           tape,
-          vectorMetadata: buildVectorMetadata(metadata),
+          vectorMetadata: projectSegmentVectorMetadata(metadata),
         };
       }),
     );

@@ -276,14 +276,7 @@ export function normalizedExtractorCandidate(value: unknown, workspaceId: string
 }
 
 
-export type ExtractorProtocol = "chat_completions" | "responses";
-
-export interface ExtractorConfig {
-  endpoint: string;
-  apiKey: string;
-  model: string;
-  protocol: ExtractorProtocol;
-}
+export type { ExtractorConfig, ExtractorProtocol } from "../../ai/llm";
 
 
 export function retryDelayMs(attemptCount: number): number {

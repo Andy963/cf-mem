@@ -2,7 +2,7 @@ import { fetchByIds } from "../db/d1";
 import type { StoredMemoryRow } from "./schema";
 import type { Env } from "../env";
 import type { ProjectScope } from "../project";
-import { chunkArray } from "../utils";
+import { chunkArray, readPositiveIntEnv } from "../utils";
 import { isWebReferenceRow } from "./profile/evidence";
 import { createExtractionJob } from "./profile/queue";
 import { normalizeExternalSessionId } from "./session";
@@ -47,11 +47,6 @@ interface SegmentGroupKey {
 interface NudgeCandidateRow {
   id: string;
   project_id: string;
-}
-
-function positiveIntEnv(raw: string | undefined, fallback: number): number {
-  const parsed = Number(raw);
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
 }
 
 function metadataField(row: StoredMemoryRow | undefined, key: string): string {
@@ -110,8 +105,8 @@ function takeEvidenceBatch(ids: string[], resolved: ReadonlyMap<string, StoredMe
  * handler; cheap when there is nothing to do (one indexed SELECT).
  */
 export async function runNudgeExtractionScan(env: Env): Promise<NudgeScanResult> {
-  const maxSegments = positiveIntEnv(env.MEMORY_NUDGE_MAX_SEGMENTS_PER_TICK, DEFAULT_MAX_SEGMENTS_PER_TICK);
-  const minAgeMs = positiveIntEnv(env.MEMORY_NUDGE_MIN_AGE_MS, DEFAULT_MIN_AGE_MS);
+  const maxSegments = readPositiveIntEnv(env.MEMORY_NUDGE_MAX_SEGMENTS_PER_TICK, DEFAULT_MAX_SEGMENTS_PER_TICK);
+  const minAgeMs = readPositiveIntEnv(env.MEMORY_NUDGE_MIN_AGE_MS, DEFAULT_MIN_AGE_MS);
   const now = Date.now();
 
   const candidates = await env.DB.prepare(

@@ -1,4 +1,5 @@
 import { embedTexts } from "../ai/embedding";
+import { callConfiguredLlm, tryResolveExtractorLlmConfig } from "../ai/llm";
 import {
   fetchActiveClaimScopeFingerprint,
   fetchActiveClaimsBySemanticScope,
@@ -9,7 +10,7 @@ import type { ProjectScope } from "../project";
 import { readBoolEnv } from "../utils";
 import { cosineSimilarity, findVectorizedClaimMatches } from "./claim-index";
 import { type ClaimInput, ClaimSchemaError } from "./claims";
-import { isBreakerOpenError, withBreaker } from "./llm-breaker";
+import { isBreakerOpenError } from "./llm-breaker";
 
 // Deterministic identity keys (see fetchActiveClaimByIdentity) only catch claims
 // written with byte-identical subject/memory_key/value/canonical_text. Extraction
@@ -28,8 +29,6 @@ const DEDUP_LLM_TIMEOUT_MS = 15_000;
 const DEDUP_LOCK_TTL_MS = 120_000;
 const DEDUP_EMBEDDING_BATCH_SIZE = 32;
 const VECTORIZE_VISIBILITY_WINDOW_MS = 60_000;
-
-type ExtractorProtocol = "chat_completions" | "responses";
 
 export interface DedupConfig {
   sameScore: number;
@@ -60,11 +59,6 @@ export type SemanticAction =
   | { kind: "reinforce"; match: StoredClaimRow; meta: DedupMeta }
   | { kind: "replace"; match: StoredClaimRow; meta: DedupMeta };
 
-function extractorProtocol(env: Env): ExtractorProtocol | null {
-  const protocol = env.PROFILE_EXTRACTOR_PROTOCOL?.trim() || "chat_completions";
-  return protocol === "chat_completions" || protocol === "responses" ? protocol : null;
-}
-
 export function readDedupConfig(env: Env): DedupConfig {
   const parseScore = (raw: string | undefined, fallback: number) => {
     const normalized = raw?.trim();
@@ -80,17 +74,13 @@ export function readDedupConfig(env: Env): DedupConfig {
     parseScore(env.CLAIM_DEDUP_REVIEW_MIN_SCORE, DEFAULT_REVIEW_MIN_SCORE),
     sameScore,
   );
-  const protocol = extractorProtocol(env);
   return {
     sameScore,
     reviewMinScore,
     topK: Number.isFinite(rawTopK) && rawTopK >= 1 ? Math.min(Math.trunc(rawTopK), 50) : DEFAULT_TOP_K,
     llmEnabled:
-      readBoolEnv(env.CLAIM_DEDUP_LLM_ENABLED, true) &&
-      protocol !== null &&
-      Boolean(env.EXTRACTOR_LLM_API_BASE?.trim()) &&
-      Boolean(env.EXTRACTOR_LLM_API_KEY?.trim()) &&
-      Boolean(env.EXTRACTOR_LLM_MODEL?.trim()),
+      readBoolEnv(env.CLAIM_DEDUP_LLM_ENABLED, true)
+      && tryResolveExtractorLlmConfig(env) !== null,
     // Off by default: auto-superseding an active claim silently rewrites
     // remembered history. Opt in only when the feeding pipeline is trusted to
     // judge "newer state" correctly.
@@ -237,16 +227,7 @@ async function findNearestSemanticMatch(
   return { match: best, snapshot };
 }
 
-function verdictExtraction(content: unknown): Verdict {
-  const text = typeof content === "string"
-    ? content
-    : Array.isArray(content)
-      ? content
-        .map((part) => part !== null && typeof part === "object" && typeof (part as { text?: unknown }).text === "string"
-          ? (part as { text: string }).text
-          : "")
-        .join("")
-      : "";
+function verdictExtraction(text: string): Verdict {
   const start = text.indexOf("{");
   const end = text.lastIndexOf("}");
   if (start === -1 || end <= start) {
@@ -274,11 +255,6 @@ export async function judgeClaimPair(
   const config = readDedupConfig(env);
   if (!config.llmEnabled) return null;
 
-  const protocol = extractorProtocol(env);
-  if (!protocol) return null;
-  const endpoint = (env.EXTRACTOR_LLM_API_BASE?.trim() || "").replace(/\/+$/, "");
-  const endpointSuffix = protocol === "responses" ? "/responses" : "/chat/completions";
-  const url = endpoint.endsWith(endpointSuffix) ? endpoint : `${endpoint}${endpointSuffix}`;
   const systemPrompt = [
     "You arbitrate whether two memory claims state the same fact.",
     'Answer with JSON only: {"verdict": "same" | "update" | "conflict"}',
@@ -301,54 +277,13 @@ export async function judgeClaimPair(
     `- value: ${JSON.stringify(incoming.value) ?? "null"}`,
   ].join("\n");
 
-  return withBreaker(env, async () => {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), DEDUP_LLM_TIMEOUT_MS);
-    try {
-      const response = await fetch(url, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          authorization: `Bearer ${env.EXTRACTOR_LLM_API_KEY?.trim() ?? ""}`,
-        },
-        body: JSON.stringify(
-          protocol === "responses"
-            ? {
-              model: env.EXTRACTOR_LLM_MODEL?.trim(),
-              instructions: systemPrompt,
-              input: `${input}\n\nReturn JSON only.`,
-              text: { format: { type: "json_object" } },
-              max_output_tokens: 200,
-            }
-            : {
-              model: env.EXTRACTOR_LLM_MODEL?.trim(),
-              temperature: 0,
-              max_tokens: 200,
-              messages: [
-                { role: "system", content: systemPrompt },
-                { role: "user", content: input },
-              ],
-            },
-        ),
-        signal: controller.signal,
-      });
-      if (!response.ok) {
-        const errText = await response.text().catch(() => "");
-        throw new Error(`claim_dedup_llm_http_${response.status}:${errText.slice(0, 300)}`);
-      }
-      const payload = await response.json() as {
-        choices?: Array<{ message?: { content?: unknown } }>;
-        output?: Array<{ content?: Array<{ type?: unknown; text?: unknown }> }>;
-      };
-      const content = protocol === "responses"
-        ? payload.output?.flatMap((item) => item.content ?? [])
-          .find((item) => item.type === "output_text")?.text
-        : payload.choices?.[0]?.message?.content;
-      return verdictExtraction(content);
-    } finally {
-      clearTimeout(timeout);
-    }
-  });
+  return callConfiguredLlm(env, {
+    systemPrompt,
+    userPrompt: input,
+    maxTokens: 200,
+    timeoutMs: DEDUP_LLM_TIMEOUT_MS,
+    errorPrefix: "claim_dedup_llm",
+  }, verdictExtraction);
 }
 
 // Decides what to do with an incoming claim that has no deterministic identity

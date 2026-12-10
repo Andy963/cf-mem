@@ -1,7 +1,7 @@
 import { fetchByIds } from "../../db/d1";
 import type { Env } from "../../env";
 import type { ProjectScope } from "../../project";
-import { chunkArray } from "../../utils";
+import { chunkArray, readPositiveIntEnv } from "../../utils";
 import { ClaimDedupLockBusyError } from "../claim-dedup";
 import { getBreakerOpenUntilAt, isBreakerOpenError } from "../llm-breaker";
 import { markSegmentsExtractionFailed } from "../nudge";
@@ -145,19 +145,14 @@ export async function processProfileJob(env: Env, id: string): Promise<void> {
 }
 
 function batchLimits(env: Env): { maxChars: number; maxSegments: number; idleMs: number } {
-  const maxChars = positiveIntEnv(env.PROFILE_BATCH_MAX_CHARS, DEFAULT_BATCH_MAX_CHARS);
+  const maxChars = readPositiveIntEnv(env.PROFILE_BATCH_MAX_CHARS, DEFAULT_BATCH_MAX_CHARS);
   return {
     // A batch must still fit MAX_EVIDENCE_CHARS or boundedEvidenceText would
     // silently drop its tail.
     maxChars: Math.min(maxChars, MAX_EVIDENCE_CHARS),
-    maxSegments: Math.min(positiveIntEnv(env.PROFILE_BATCH_MAX_SEGMENTS, MAX_EVIDENCE_SEGMENTS), MAX_EVIDENCE_SEGMENTS),
-    idleMs: positiveIntEnv(env.PROFILE_BATCH_IDLE_MS, DEFAULT_BATCH_IDLE_MS),
+    maxSegments: Math.min(readPositiveIntEnv(env.PROFILE_BATCH_MAX_SEGMENTS, MAX_EVIDENCE_SEGMENTS), MAX_EVIDENCE_SEGMENTS),
+    idleMs: readPositiveIntEnv(env.PROFILE_BATCH_IDLE_MS, DEFAULT_BATCH_IDLE_MS),
   };
-}
-
-function positiveIntEnv(raw: string | undefined, fallback: number): number {
-  const parsed = Number(raw);
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
 }
 
 /**
