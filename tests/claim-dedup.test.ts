@@ -243,4 +243,28 @@ describe("resolveSemanticDuplicate cross-type matching", () => {
     if (action.kind !== "reinforce") return;
     expect(action.match.id).toBe("claim-recent-window");
   });
+
+  it("parses chat completion array content parts in judgeClaimPair", async () => {
+    const existing = createRuleClaim();
+    const { db } = createDatabase([existing]);
+    const env = createEnv(db);
+    mocks.findVectorizedClaimMatches.mockResolvedValue([{ id: existing.id, score: 0.9 }]);
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(
+      JSON.stringify({
+        choices: [{ message: { content: [{ type: "text", text: '{"verdict":' }, { type: "text", text: '"same"}' }] } }],
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    )));
+
+    const incoming = createIncomingClaim({
+      value: "always_run_tests",
+      canonicalText: "Always run the test suite prior to committing.",
+    });
+    const action = await resolveSemanticDuplicate(env, db, "project-1", incoming, readDedupConfig(env));
+
+    expect(action.kind).toBe("reinforce");
+    if (action.kind !== "reinforce") return;
+    expect(action.meta.provider).toBe("llm");
+    expect(action.meta.verdict).toBe("same");
+  });
 });

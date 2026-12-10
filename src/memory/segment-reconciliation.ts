@@ -1,7 +1,7 @@
 import { embedTexts } from "../ai/embedding";
 import { fetchByIds } from "../db/d1";
 import type { Env, Primitive } from "../env";
-import type { PreparedIndexItem } from "./schema";
+import { parseSegmentVectorMetadataJson, type PreparedIndexItem } from "./schema";
 
 const DEFAULT_LIMIT = 100;
 const LEASE_MS = 60_000;
@@ -31,20 +31,11 @@ function errorLabel(error: unknown): string {
 }
 
 function vectorMetadata(projectId: string, row: Record<string, unknown>): Record<string, Primitive> {
-  let metadata: Record<string, unknown> = {};
-  try {
-    const parsed = JSON.parse(typeof row.metadata_json === "string" ? row.metadata_json : "{}");
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) metadata = parsed;
-  } catch {}
-  const projected: Record<string, Primitive> = { project_id: projectId };
-  const source: Record<string, unknown> = { ...metadata, session_id: row.session_id, tape: row.tape };
-  for (const key of ["session_id", "tape", "kind", "chat_id", "user_id", "category", "workspace_id"]) {
-    const value = source[key];
-    if (typeof value === "string" && value) projected[key] = value;
-    if (typeof value === "number" && Number.isFinite(value)) projected[key] = value;
-    if (typeof value === "boolean") projected[key] = value;
-  }
-  return projected;
+  return parseSegmentVectorMetadataJson(row.metadata_json, {
+    project_id: projectId,
+    session_id: row.session_id,
+    tape: row.tape,
+  }) ?? { project_id: projectId };
 }
 
 export async function completeSegmentVectorJobs(

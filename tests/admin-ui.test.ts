@@ -99,6 +99,7 @@ describe("Admin dashboard information architecture", () => {
   it.skipIf(!chromePath)("keeps a closed claim dialog hidden in Chromium", () => {
     const directory = mkdtempSync(join(tmpdir(), "cf-mem-admin-ui-"));
     const file = join(directory, "dashboard.html");
+    const userDataDir = join(directory, "profile");
     try {
       const measurement = `<script>setTimeout(() => { document.body.dataset.closedDialogDisplay = getComputedStyle(document.getElementById("claim-dialog")).display; }, 50);</script>`;
       writeFileSync(file, DASHBOARD_HTML.replace(/<script>[\s\S]*<\/script>/, measurement));
@@ -106,16 +107,25 @@ describe("Admin dashboard information architecture", () => {
         "--headless",
         "--no-sandbox",
         "--disable-gpu",
+        "--disable-dev-shm-usage",
+        "--disable-extensions",
+        "--no-first-run",
+        `--user-data-dir=${userDataDir}`,
         "--virtual-time-budget=500",
         "--dump-dom",
         `file://${file}`
-      ], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+      ], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+        timeout: 20_000,
+        killSignal: "SIGKILL",
+      });
 
       expect(output).toContain('data-closed-dialog-display="none"');
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
-  }, 15_000);
+  }, 25_000);
 });
 
 const sampleClaim = {

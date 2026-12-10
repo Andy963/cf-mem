@@ -10,6 +10,7 @@ import { flushReadyEvidenceGroups, processProfileJobs } from "./memory/profile";
 import { runNudgeExtractionScan } from "./memory/nudge";
 import { runClaimVectorReconciliation } from "./memory/claim-reconciliation";
 import { runSegmentVectorReconciliation } from "./memory/segment-reconciliation";
+import { readPositiveIntEnv } from "./utils";
 
 // Each job runs up to three sequential extractor calls with a 60s timeout each,
 // so two jobs by default stays safely within the waitUntil budget while allowing
@@ -18,9 +19,7 @@ const DEFAULT_PROFILE_JOBS_PER_TICK = 2;
 const MAX_PROFILE_JOBS_PER_TICK = 10;
 
 export function profileJobsPerTick(env: Pick<Env, "PROFILE_JOBS_PER_TICK">): number {
-  const parsed = Number(env.PROFILE_JOBS_PER_TICK);
-  if (!Number.isInteger(parsed) || parsed < 1) return DEFAULT_PROFILE_JOBS_PER_TICK;
-  return Math.min(parsed, MAX_PROFILE_JOBS_PER_TICK);
+  return Math.min(readPositiveIntEnv(env.PROFILE_JOBS_PER_TICK, DEFAULT_PROFILE_JOBS_PER_TICK), MAX_PROFILE_JOBS_PER_TICK);
 }
 
 async function validateRequestProjectId(request: Request, projectId: string): Promise<void> {

@@ -1,6 +1,6 @@
+import { callConfiguredLlm } from "../../ai/llm";
 import type { StoredClaimRow } from "../../db/d1";
 import type { Env } from "../../env";
-import { withBreaker } from "../llm-breaker";
 import {
   EXTRACTOR_TIMEOUT_MS,
   MAX_EXTRACTOR_CANDIDATES,
@@ -11,27 +11,7 @@ import {
   type CandidateVerdict,
   type ExtractedClaim,
   type ReconciliationDecision,
-  type ExtractorConfig,
 } from "./shared";
-
-function extractorConfig(env: Env): ExtractorConfig {
-  const protocol = env.PROFILE_EXTRACTOR_PROTOCOL?.trim() || "chat_completions";
-  const rawEndpoint = (env.EXTRACTOR_LLM_API_BASE?.trim() || "").replace(/\/+$/, "");
-  const apiKey = env.EXTRACTOR_LLM_API_KEY?.trim();
-  const model = env.EXTRACTOR_LLM_MODEL?.trim();
-  if (!rawEndpoint || !apiKey || !model) throw new Error("Profile extractor is not configured");
-  if (protocol !== "chat_completions" && protocol !== "responses") {
-    throw new Error("PROFILE_EXTRACTOR_PROTOCOL must be chat_completions or responses");
-  }
-  return {
-    endpoint: rawEndpoint.endsWith(protocol === "responses" ? "/responses" : "/chat/completions")
-      ? rawEndpoint
-      : `${rawEndpoint}/${protocol === "responses" ? "responses" : "chat/completions"}`,
-    apiKey,
-    model,
-    protocol,
-  };
-}
 
 async function callExtractorLlm(
   env: Env,
@@ -41,89 +21,13 @@ async function callExtractorLlm(
   maxTokens: number,
   errorPrefix: string,
 ): Promise<string> {
-  // The breaker wraps the whole request so provider outages (5xx/429/timeout)
-  // stop costing every cron tick after 3 consecutive failures; a cooldown
-  // later admits one probe call (half-open). D1 state is written inside.
-  return withBreaker(env, () => callExtractorLlmInner(env, systemPrompt, instructions, input, maxTokens, errorPrefix));
-}
-
-async function callExtractorLlmInner(
-  env: Env,
-  systemPrompt: string,
-  instructions: string,
-  input: string,
-  maxTokens: number,
-  errorPrefix: string,
-): Promise<string> {
-  const config = extractorConfig(env);
-  const fullInput = `${instructions}\n\n${input}`;
-
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), EXTRACTOR_TIMEOUT_MS);
-  try {
-    const requestBody = config.protocol === "responses"
-      ? {
-        model: config.model,
-        instructions: systemPrompt,
-        input: `${fullInput}\n\nReturn JSON only.`,
-        text: { format: { type: "json_object" } },
-        max_output_tokens: maxTokens,
-      }
-      : {
-        model: config.model,
-        temperature: 0,
-        max_tokens: maxTokens,
-        messages: [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: fullInput },
-        ],
-      };
-    const response = await fetch(config.endpoint, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        authorization: `Bearer ${config.apiKey}`,
-      },
-      body: JSON.stringify(requestBody),
-      signal: controller.signal,
-    });
-    if (!response.ok) {
-      const errText = await response.text().catch(() => "");
-      throw new Error(`${errorPrefix}_http_${response.status}:${errText.slice(0, 300)}`);
-    }
-    const payload = await response.json() as {
-      choices?: Array<{ finish_reason?: unknown; message?: { content?: unknown; reasoning?: unknown; reasoning_details?: unknown } }>;
-      output?: Array<{ content?: Array<{ type?: unknown; text?: unknown }> }>;
-    };
-    const firstChoice = payload.choices?.[0];
-    const content = config.protocol === "responses"
-      ? payload.output?.flatMap((item) => item.content ?? [])
-        .find((item) => item.type === "output_text")?.text
-      : chatCompletionText(firstChoice?.message?.content);
-    if (typeof content !== "string") {
-      throw new Error(`${errorPrefix}_response_missing_content:${JSON.stringify({
-        choice_count: payload.choices?.length ?? 0,
-        finish_reason: firstChoice?.finish_reason ?? null,
-        content_type: Array.isArray(firstChoice?.message?.content) ? "array" : typeof firstChoice?.message?.content,
-        reasoning_type: Array.isArray(firstChoice?.message?.reasoning) ? "array" : typeof firstChoice?.message?.reasoning,
-        reasoning_details_count: Array.isArray(firstChoice?.message?.reasoning_details) ? firstChoice.message.reasoning_details.length : 0,
-      })}`);
-    }
-    return content;
-  } finally {
-    clearTimeout(timeout);
-  }
-}
-
-function chatCompletionText(content: unknown): string | undefined {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return undefined;
-  const text = content.flatMap((part) => {
-    if (!part || typeof part !== "object" || Array.isArray(part)) return [];
-    const value = (part as { text?: unknown }).text;
-    return typeof value === "string" ? [value] : [];
-  }).join("");
-  return text || undefined;
+  return callConfiguredLlm(env, {
+    systemPrompt,
+    userPrompt: `${instructions}\n\n${input}`,
+    maxTokens,
+    timeoutMs: EXTRACTOR_TIMEOUT_MS,
+    errorPrefix,
+  });
 }
 
 function parseExtractorJson(content: string): unknown {
