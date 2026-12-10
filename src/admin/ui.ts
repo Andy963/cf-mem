@@ -23,6 +23,7 @@ export const DASHBOARD_HTML = `<!doctype html>
       <button class="view-tab" id="tab-overview" type="button" role="tab" aria-selected="true" aria-controls="overview-view" data-view="overview">Overview</button>
       <button class="view-tab" id="tab-claims" type="button" role="tab" aria-selected="false" aria-controls="claims-view" data-view="claims" tabindex="-1">Claims</button>
       <button class="view-tab" id="tab-prompts" type="button" role="tab" aria-selected="false" aria-controls="prompts-view" data-view="prompts" tabindex="-1">Extraction prompts</button>
+      <button class="view-tab" id="tab-operations" type="button" role="tab" aria-selected="false" aria-controls="operations-view" data-view="operations" tabindex="-1">Operations</button>
     </nav>
     <p class="error-banner" id="error" role="alert" hidden></p>
     <p class="notice-banner" id="notice" role="status" aria-live="polite" hidden></p>
@@ -36,7 +37,13 @@ export const DASHBOARD_HTML = `<!doctype html>
         <div class="metric-card"><div class="metric-label">Projects</div><div class="metric-value" id="projects">—</div><div class="hint">Isolated memory scopes</div></div>
       </div>
       <section class="panel" aria-labelledby="pipeline-title">
-        <div class="panel-heading"><h2 id="pipeline-title">Pipeline health</h2><span class="status-pill" id="pipeline-summary">Checking background queues…</span></div>
+        <div class="panel-heading">
+          <h2 id="pipeline-title">Pipeline health</h2>
+          <div class="panel-heading-actions">
+            <span class="status-pill" id="pipeline-summary">Checking background queues…</span>
+            <button type="button" class="link-action open-operations" id="open-operations">Open operations</button>
+          </div>
+        </div>
         <div class="metric-grid pipeline-grid" aria-label="Pipeline metrics">
           <div class="metric-card"><div class="metric-label">LLM breaker</div><div class="metric-value" id="breaker-state">—</div><div class="hint" id="breaker-detail">No recent failures</div></div>
           <div class="metric-card"><div class="metric-label">Extraction queue</div><div class="metric-value" id="extraction-backlog">—</div><div class="hint" id="extraction-detail">—</div></div>
@@ -105,12 +112,70 @@ export const DASHBOARD_HTML = `<!doctype html>
         </div>
       </section>
     </section>
+
+    <section id="operations-view" role="tabpanel" aria-labelledby="tab-operations" hidden>
+      <div class="view-heading"><div><h2>Operations</h2><p>Inspect extraction jobs, retry failures, and reset the LLM circuit breaker.</p></div><span class="hint" id="jobs-count">Not loaded</span></div>
+      <section class="panel" aria-labelledby="ops-breaker-title">
+        <div class="panel-heading">
+          <h2 id="ops-breaker-title">LLM circuit breaker</h2>
+          <span class="status-pill" id="ops-breaker-status">—</span>
+        </div>
+        <div class="ops-breaker-body">
+          <div class="ops-breaker-meta" id="ops-breaker-detail">Checking breaker state…</div>
+          <button type="button" class="danger" id="reset-breaker">Reset LLM breaker</button>
+        </div>
+        <div class="ops-confirm-row" id="reset-breaker-confirm" hidden>
+          <div class="prompt-confirm-bar">
+            <span>Reset the LLM circuit breaker? Background extraction calls will resume immediately on the next tick.</span>
+            <button type="button" class="danger" id="confirm-reset-breaker">Confirm reset</button>
+            <button type="button" class="op-button" id="cancel-reset-breaker">Cancel</button>
+          </div>
+        </div>
+      </section>
+      <section class="panel" aria-labelledby="ops-jobs-title">
+        <div class="panel-heading">
+          <h2 id="ops-jobs-title">Extraction jobs</h2>
+          <span class="hint" id="jobs-scope">All projects</span>
+        </div>
+        <div class="ops-toolbar">
+          <div class="ops-filters" id="job-filters">
+            <select id="job-status" aria-label="Filter jobs by status">
+              <option value="">All statuses</option>
+              <option value="dead">Dead</option>
+              <option value="failed">Failed</option>
+              <option value="pending">Pending</option>
+              <option value="processing">Processing</option>
+              <option value="completed">Completed</option>
+            </select>
+            <select id="job-project" aria-label="Filter jobs by project">
+              <option value="">All projects</option>
+            </select>
+          </div>
+          <div class="ops-batch-controls">
+            <label for="retry-dead-limit">Max retry<input class="inline-number" id="retry-dead-limit" type="number" min="1" max="50" value="20" aria-label="Max jobs to retry"></label>
+            <label class="checkbox-label"><input type="checkbox" id="retry-include-failed">Include failed</label>
+            <button type="button" id="retry-dead-jobs">Retry dead jobs</button>
+          </div>
+        </div>
+        <div class="ops-confirm-row" id="retry-dead-confirm" hidden>
+          <div class="prompt-confirm-bar">
+            <span id="retry-dead-confirm-text">Requeue up to 20 dead extraction jobs?</span>
+            <button type="button" class="danger" id="confirm-retry-dead">Confirm retry</button>
+            <button type="button" class="op-button" id="cancel-retry-dead">Cancel</button>
+          </div>
+        </div>
+        <div class="table-wrap jobs-table-wrap"><table class="jobs-table"><thead><tr><th>Job</th><th>Status</th><th>Attempts</th><th>Last error</th><th>Updated</th><th>Action</th></tr></thead><tbody id="job-rows"></tbody></table></div>
+        <div class="job-cards" id="job-cards" aria-label="Extraction job results"></div>
+        <div class="pager"><span id="jobs-page-label">—</span><div class="pager-controls"><button type="button" id="jobs-previous-page">Previous</button><button type="button" id="jobs-next-page">Next</button></div></div>
+      </section>
+    </section>
   </div>
 
   <dialog id="claim-dialog" aria-labelledby="claim-dialog-title">
     <div class="dialog-head">
       <h2 id="claim-dialog-title">Claim detail</h2>
       <div class="dialog-actions">
+        <button type="button" id="approve-claim" hidden>Approve</button>
         <button type="button" id="edit-claim">Edit</button>
         <button type="button" id="add-tag">Add tag</button>
         <span class="destructive-actions"><button type="button" class="danger" id="retract-claim">Retract</button><button type="button" class="danger" id="delete-claim">Delete</button></span>

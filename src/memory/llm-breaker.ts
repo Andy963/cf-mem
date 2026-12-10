@@ -31,6 +31,38 @@ interface BreakerRow {
   updated_at: number | null;
 }
 
+export interface BreakerStateSnapshot {
+  consecutive_failures: number;
+  open_until_at: number | null;
+  is_open: boolean;
+  last_error: string | null;
+  updated_at: number | null;
+}
+
+export async function resetBreakerState(db: D1Database, now: number = Date.now()): Promise<BreakerStateSnapshot> {
+  await db.prepare(
+    `INSERT INTO llm_breaker_state (id, consecutive_failures, open_until_at, last_error, updated_at)
+     VALUES (1, 0, NULL, NULL, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       consecutive_failures = 0,
+       open_until_at = NULL,
+       last_error = NULL,
+       updated_at = MAX(llm_breaker_state.updated_at + 1, excluded.updated_at)`,
+  ).bind(now).run();
+
+  const row = await db.prepare(
+    "SELECT consecutive_failures, open_until_at, last_error, updated_at FROM llm_breaker_state WHERE id = 1",
+  ).first<BreakerRow>();
+  const openUntilAt = row?.open_until_at ?? null;
+  return {
+    consecutive_failures: Number(row?.consecutive_failures ?? 0),
+    open_until_at: openUntilAt,
+    is_open: openUntilAt !== null && openUntilAt > now,
+    last_error: row?.last_error ?? null,
+    updated_at: row?.updated_at ?? null,
+  };
+}
+
 async function readBreakerState(db: D1Database): Promise<BreakerRow> {
   try {
     const row = await db.prepare(
