@@ -1,5 +1,6 @@
 import { fetchOwnerClaims as fetchOwnerClaimRows, type StoredClaimRow } from "../../db/d1";
 import type { Env } from "../../env";
+import { readPositiveIntEnv } from "../../utils";
 import {
   CLAIM_CATEGORIES,
   defaultClaimApplicability,
@@ -31,6 +32,15 @@ export const DEFAULT_BATCH_MAX_CHARS = 64_000;
 export const DEFAULT_BATCH_IDLE_MS = 900_000;
 export const MAX_FLUSH_BATCHES_PER_GROUP = 4;
 export const INBOX_DELETE_CHUNK_SIZE = 50;
+// Each job runs up to three sequential extractor calls with a 60s timeout each,
+// so two jobs by default stays safely within the waitUntil budget while allowing
+// operators to raise throughput up to MAX_PROFILE_JOBS_PER_TICK during recovery.
+const DEFAULT_PROFILE_JOBS_PER_TICK = 2;
+const MAX_PROFILE_JOBS_PER_TICK = 10;
+
+export function profileJobsPerTick(env: Pick<Env, "PROFILE_JOBS_PER_TICK">): number {
+  return Math.min(readPositiveIntEnv(env.PROFILE_JOBS_PER_TICK, DEFAULT_PROFILE_JOBS_PER_TICK), MAX_PROFILE_JOBS_PER_TICK);
+}
 
 export type JobStatus = "pending" | "processing" | "completed" | "failed" | "dead";
 

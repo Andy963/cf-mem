@@ -7,7 +7,7 @@ export {
 } from "./profile/client";
 export type { ExtractionTestResult } from "./profile/client";
 
-export { resolveProfileClaimScope } from "./profile/shared";
+export { profileJobsPerTick, resolveProfileClaimScope } from "./profile/shared";
 export type {
   CandidateVerdict,
   ExtractedClaim,

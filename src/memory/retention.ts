@@ -26,8 +26,12 @@ interface SegmentCandidate {
   logical_bytes: number;
 }
 
+export function rawMemoryRetentionDays(env: Pick<Env, "RAW_MEMORY_RETENTION_DAYS">): number {
+  return readPositiveIntEnv(env.RAW_MEMORY_RETENTION_DAYS, DEFAULT_RETENTION_DAYS);
+}
+
 function retentionMillis(env: Env): number {
-  return readPositiveIntEnv(env.RAW_MEMORY_RETENTION_DAYS, DEFAULT_RETENTION_DAYS) * 24 * 60 * 60 * 1000;
+  return rawMemoryRetentionDays(env) * 24 * 60 * 60 * 1000;
 }
 
 function maxBytes(env: Env): number {

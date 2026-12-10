@@ -48,6 +48,10 @@ function parseRerankRequestConfig(body: unknown): RerankRequestConfig | null {
   return { enabled: true, model, topN, maxChars };
 }
 
+export function getRerankModel(env: Pick<Env, "RERANK_MODEL">): string {
+  return env.RERANK_MODEL?.trim() || DEFAULT_RERANK_MODEL;
+}
+
 export function resolveRerankConfig(
   env: Pick<Env, "RERANK_DEFAULT_ENABLED" | "RERANK_MODEL">,
   requestBody: unknown,
@@ -61,7 +65,7 @@ export function resolveRerankConfig(
   if (!hasRerankKey) {
     if (!defaultEnabled) return null;
 
-    const model = env.RERANK_MODEL?.trim() || DEFAULT_RERANK_MODEL;
+    const model = getRerankModel(env);
     const topN = clampInt(DEFAULT_RERANK_TOP_N, requestedTopK, MAX_RERANK_TOP_N);
     const maxChars = clampInt(DEFAULT_RERANK_MAX_CHARS, 128, 16384);
     return { enabled: true, model, topN, maxChars };
@@ -73,7 +77,7 @@ export function resolveRerankConfig(
   const parsed = parseRerankRequestConfig(requestBody);
   if (!parsed) return null;
 
-  const model = parsed.model?.trim() || env.RERANK_MODEL?.trim() || DEFAULT_RERANK_MODEL;
+  const model = parsed.model?.trim() || getRerankModel(env);
   const topN = clampInt(parsed.topN ?? DEFAULT_RERANK_TOP_N, requestedTopK, MAX_RERANK_TOP_N);
   const maxChars = clampInt(parsed.maxChars ?? DEFAULT_RERANK_MAX_CHARS, 128, 16384);
 
