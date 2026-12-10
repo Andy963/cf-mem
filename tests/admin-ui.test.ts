@@ -284,4 +284,83 @@ describe("Admin dashboard interactions", () => {
     expect(confirmMock).toHaveBeenCalled();
     expect(fetchMock.mock.calls.some(([url, options]) => String(url).includes("/admin/api/claims/claim-1") && options?.method === "DELETE")).toBe(true);
   });
+
+  it("renders pipeline health metrics and latest failure details in Overview", async () => {
+    const window = new Window({ url: "https://cf-mem.test/admin" });
+    dashboardWindows.push(window);
+    const fetchMock = vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      const json = (value: unknown) => new Response(JSON.stringify(value), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+      if (url.startsWith("/admin/api/overview")) {
+        return json({
+          summary: {
+            claims_total: 10,
+            claims_active: 8,
+            segments_total: 20,
+            segments_pending_deletion: 1,
+            storage_bytes: 2048,
+            projects_total: 2,
+            newest_update_at: 1787635200000
+          },
+          projects: [],
+          pipeline: {
+            llm_breaker: {
+              consecutive_failures: 3,
+              open_until_at: 1787635800000,
+              is_open: true,
+              last_error: "config_http_400",
+              updated_at: 1787635200000
+            },
+            extraction_jobs: {
+              pending: 2,
+              processing: 1,
+              failed: 4,
+              dead: 12,
+              completed: 50,
+              latest_failure_error: "extractor_http_400:model_not_found",
+              latest_failure_at: 1787635200000
+            },
+            vector_jobs: {
+              claim_pending_or_failed: 3,
+              segment_pending_or_failed: 2
+            },
+            deletion_jobs: {
+              pending_or_failed: 1
+            }
+          }
+        });
+      }
+      if (url.startsWith("/admin/api/claims?")) return json({ page: 1, page_size: 25, total: 0, claims: [] });
+      if (url.startsWith("/admin/api/prompts")) {
+        return json({
+          extractor_instructions: "Extract",
+          verifier_instructions: "Verify",
+          is_custom: false,
+          default_extractor_instructions: "Extract",
+          default_verifier_instructions: "Verify"
+        });
+      }
+      return json({ ok: true });
+    });
+    Object.assign(window, { fetch: fetchMock, prompt: vi.fn(), confirm: vi.fn(), alert: vi.fn() });
+    const html = DASHBOARD_HTML.replace(/<script>[\s\S]*<\/script>/, "");
+    window.document.open();
+    window.document.write(html);
+    window.document.close();
+    window.eval(inlineScript());
+    await vi.waitFor(() => {
+      expect(window.document.getElementById("breaker-state")?.textContent).toBe("Open");
+    });
+
+    expect(window.document.getElementById("pipeline-summary")?.textContent).toBe("Degraded: LLM breaker open");
+    expect(window.document.getElementById("extraction-backlog")?.textContent).toBe("7");
+    expect(window.document.getElementById("extraction-detail")?.textContent).toContain("12 dead");
+    expect(window.document.getElementById("vector-backlog")?.textContent).toBe("5");
+    expect(window.document.getElementById("deletion-backlog")?.textContent).toBe("1");
+    expect(window.document.getElementById("pipeline-last-error")?.hidden).toBe(false);
+    expect(window.document.getElementById("pipeline-last-error")?.textContent).toContain("model_not_found");
+  });
 });

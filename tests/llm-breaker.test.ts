@@ -1,7 +1,7 @@
 import type { D1Database } from "@cloudflare/workers-types";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Env } from "../src/env";
-import { withBreaker } from "../src/memory/llm-breaker";
+import { classifyBreakerFailure, withBreaker } from "../src/memory/llm-breaker";
 
 interface BreakerSnapshot {
   consecutive_failures: number;
@@ -203,5 +203,28 @@ describe("withBreaker", () => {
     expect(statements.some((statement) => statement.sql.includes(
       "AND updated_at = ?",
     ))).toBe(true);
+  });
+
+  it("classifies provider-wide auth and model config 4xx errors as breaker failures", async () => {
+    expect(classifyBreakerFailure(new Error("extractor_http_401:unauthorized"))).toBe("config_http_401");
+    expect(classifyBreakerFailure(new Error("extractor_http_403:forbidden"))).toBe("config_http_403");
+    expect(classifyBreakerFailure(new Error(
+      'extractor_http_400:{"error":{"message":"unknown provider for model gemini-3.7-flash-high","code":"model_not_found"}}',
+    ))).toBe("config_http_400");
+    expect(classifyBreakerFailure(new Error("extractor_http_404:{\"error\":{\"message\":\"no such model\"}}"))).toBe("config_http_404");
+    expect(classifyBreakerFailure(new Error("extractor_http_422:invalid_schema"))).toBeNull();
+
+    const { db, state } = createDatabase();
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      await expect(withBreaker(createEnv(db), async () => {
+        throw new Error(
+          'extractor_http_400:{"error":{"message":"unknown provider for model gemini-3.7-flash-high","code":"model_not_found"}}',
+        );
+      })).rejects.toThrow("model_not_found");
+    }
+
+    expect(state.consecutive_failures).toBe(3);
+    expect(state.open_until_at).toBe(1_600_000);
+    expect(state.last_error).toBe("config_http_400");
   });
 });

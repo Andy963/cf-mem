@@ -4,7 +4,7 @@ import type { ProjectScope } from "../../project";
 import { chunkArray } from "../../utils";
 import { ClaimDedupLockBusyError } from "../claim-dedup";
 import { getBreakerOpenUntilAt, isBreakerOpenError } from "../llm-breaker";
-import { markSegmentExtractionFailed } from "../nudge";
+import { markSegmentsExtractionFailed } from "../nudge";
 import { buildWebReferenceSegments } from "../web-reference";
 import {
   callExtractor,
@@ -129,9 +129,7 @@ export async function processProfileJob(env: Env, id: string): Promise<void> {
     // failure counter so the scan drops them after MAX_FAILED_ATTEMPTS.
     if (!isLockBusy) {
       const evidenceIds = jobEvidenceIds(job);
-      for (const segmentId of evidenceIds) {
-        await markSegmentExtractionFailed(env, job.project_id, segmentId).catch(() => {});
-      }
+      await markSegmentsExtractionFailed(env, job.project_id, evidenceIds).catch(() => {});
     }
     try {
       await failJob(env, job, error);

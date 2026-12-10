@@ -203,12 +203,22 @@ export async function runNudgeExtractionScan(env: Env): Promise<NudgeScanResult>
 }
 
 /**
- * Failure accounting for a nudge-enqueued segment whose extraction job died.
- * The job failure path calls this so these segments are retried a bounded
- * number of times instead of every tick forever.
+ * Batched failure accounting for segments whose extraction job failed.
+ * Chunked IN queries keep D1 round trips bounded even for 64-segment batches.
+ */
+export async function markSegmentsExtractionFailed(env: Env, projectId: string, segmentIds: string[]): Promise<void> {
+  const uniqueIds = [...new Set(segmentIds.filter((id) => typeof id === "string" && id.length > 0))];
+  for (const idChunk of chunkArray(uniqueIds, 50)) {
+    const placeholders = idChunk.map(() => "?").join(",");
+    await env.DB.prepare(
+      `UPDATE memory_segments SET extract_failed_count = extract_failed_count + 1 WHERE project_id = ? AND id IN (${placeholders})`,
+    ).bind(projectId, ...idChunk).run();
+  }
+}
+
+/**
+ * Failure accounting for a single segment whose extraction failed.
  */
 export async function markSegmentExtractionFailed(env: Env, projectId: string, segmentId: string): Promise<void> {
-  await env.DB.prepare(
-    "UPDATE memory_segments SET extract_failed_count = extract_failed_count + 1 WHERE project_id = ? AND id = ?",
-  ).bind(projectId, segmentId).run();
+  await markSegmentsExtractionFailed(env, projectId, [segmentId]);
 }
