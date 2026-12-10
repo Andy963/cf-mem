@@ -273,6 +273,56 @@ describe("GET /admin/api/overview pipeline health", () => {
     expect(body.pipeline.extraction_jobs.dead).toBe(0);
   });
 
+  it("rejects opaque-origin extractor URLs and invalid protocols without echoing secrets", async () => {
+    const db = {
+      prepare(sql: string) {
+        return {
+          async first() { return null; },
+          async all() {
+            if (sql.includes("FROM memory_claims") || sql.includes("FROM memory_segments")) return { results: [] };
+            return { results: [] };
+          },
+        };
+      },
+    } as unknown as D1Database;
+
+    const token = await createToken();
+    for (const [apiBase, protocol] of [
+      ["foo:user:opaque-secret@host", "chat_completions"],
+      ["bearer:sk-opaque-secret-123", "chat_completions"],
+      ["https://llm.example.test/v1", "invalid_protocol"],
+    ] as const) {
+      const response = await handleAdminRequest(
+        new Request("https://cf-mem.test/admin/api/overview", {
+          headers: {
+            "Cf-Access-Jwt-Assertion": token,
+            "Cf-Access-Authenticated-User-Email": "admin@example.com",
+          },
+        }),
+        {
+          DB: db,
+          ADMIN_ALLOWED_EMAIL: "admin@example.com",
+          ADMIN_ACCESS_TEAM_DOMAIN: ACCESS_TEAM_DOMAIN,
+          ADMIN_ACCESS_AUD: ACCESS_AUDIENCE,
+          EXTRACTOR_LLM_API_BASE: apiBase,
+          EXTRACTOR_LLM_API_KEY: "super-secret-key",
+          EXTRACTOR_LLM_MODEL: "gpt-6-luna",
+          PROFILE_EXTRACTOR_PROTOCOL: protocol,
+        } as Env,
+      );
+      expect(response.status).toBe(200);
+      const raw = await response.text();
+      expect(raw).not.toContain("opaque-secret");
+      expect(raw).not.toContain("sk-opaque-secret-123");
+      expect(raw).not.toContain("super-secret-key");
+      const parsed = JSON.parse(raw) as { runtime: { extractor_configured: boolean; extractor_api_base: string | null } };
+      expect(parsed.runtime.extractor_configured).toBe(false);
+      if (!apiBase.startsWith("https://")) {
+        expect(parsed.runtime.extractor_api_base).toBe("configured (invalid URL)");
+      }
+    }
+  });
+
   it("returns 400 on malformed percent-encoded claim id or tag", async () => {
     const token = await createToken();
     const env = {

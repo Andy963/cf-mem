@@ -1,6 +1,7 @@
 import type { Env } from "./env";
 import type { StoredClaimRow } from "./db/d1";
 import { getEmbeddingModel } from "./ai/embedding";
+import { tryResolveExtractorLlmConfig } from "./ai/llm";
 import { getRerankModel } from "./ai/rerank";
 import { jsonResponse, parseJson, textResponse } from "./api/http";
 import { CLAIM_CATEGORIES, type ClaimCategory } from "./memory/claims";
@@ -436,30 +437,29 @@ interface SegmentProjectAggregateRow {
   newest_update_at: number | null;
 }
 
-function sanitizeApiBase(raw: string | undefined): string | null {
+function sanitizeApiBase(raw: string | undefined): { value: string | null; valid: boolean } {
   const trimmed = raw?.trim();
-  if (!trimmed) return null;
+  if (!trimmed) return { value: null, valid: false };
   try {
     const parsed = new URL(trimmed);
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
+      return { value: "configured (invalid URL)", valid: false };
+    }
     const pathname = parsed.pathname.replace(/\/+$/, "");
-    return pathname ? `${parsed.origin}${pathname}` : parsed.origin;
+    return { value: pathname ? `${parsed.origin}${pathname}` : parsed.origin, valid: true };
   } catch {
-    return "configured (invalid URL)";
+    return { value: "configured (invalid URL)", valid: false };
   }
 }
 
 function getRuntimeConfig(env: Env): AdminRuntimeConfig {
   const extractorModel = env.EXTRACTOR_LLM_MODEL?.trim() || null;
-  const extractorApiBase = sanitizeApiBase(env.EXTRACTOR_LLM_API_BASE);
-  const extractorConfigured = Boolean(
-    env.EXTRACTOR_LLM_API_BASE?.trim()
-    && env.EXTRACTOR_LLM_API_KEY?.trim()
-    && extractorModel,
-  );
+  const apiBase = sanitizeApiBase(env.EXTRACTOR_LLM_API_BASE);
+  const extractorConfigured = Boolean(apiBase.valid && tryResolveExtractorLlmConfig(env));
   return {
     extractor_configured: extractorConfigured,
     extractor_model: extractorModel,
-    extractor_api_base: extractorApiBase,
+    extractor_api_base: apiBase.value,
     extractor_protocol: env.PROFILE_EXTRACTOR_PROTOCOL?.trim() || "chat_completions",
     embedding_model: getEmbeddingModel(env),
     rerank_model: getRerankModel(env),

@@ -64,9 +64,10 @@ describe("Admin dashboard information architecture", () => {
     expect(DASHBOARD_HTML).toContain("Retract this claim? It will stop being used for retrieval.");
   });
 
-  it("keeps the mobile detail drawer scrollable", () => {
+  it("keeps the mobile detail drawer and inline action panel scrollable", () => {
     expect(DASHBOARD_HTML).toContain("dialog:not([open]) { display: none; }");
     expect(DASHBOARD_HTML).toContain("dialog[open] { display: flex; flex-direction: column; }");
+    expect(DASHBOARD_HTML).toContain(".claim-action-panel { flex: 0 1 auto; min-height: 0; max-height: 65dvh; overflow-y: auto;");
     expect(DASHBOARD_HTML).toContain("#claim-detail { flex: 1 1 auto; min-height: 0;");
     expect(DASHBOARD_HTML).toContain("overflow-y: auto; padding: 18px;");
   });
@@ -94,7 +95,7 @@ describe("Admin dashboard information architecture", () => {
   it("emits syntactically valid inline JavaScript without blocking browser dialogs", () => {
     const script = inlineScript();
     expect(() => new Function(script)).not.toThrow();
-    expect(script).not.toMatch(/(?<![\w.])(prompt|confirm|alert)\s*\(/);
+    expect(script).not.toMatch(/(?:(?<![\w.])|\b(?:window|globalThis)\.)(prompt|confirm|alert)\s*\(/);
   });
 
   const chromePath = process.env.CHROME_BIN || ["/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser"].find(existsSync);
@@ -189,6 +190,16 @@ async function createDashboard(options?: { url?: string; overviewOverride?: Reco
       headers: { "Content-Type": "application/json" }
     });
     if (url === "/admin/api/claims/claim-1" && init?.method === "DELETE") return json({ ok: true, deleted: true });
+    if (url === "/admin/api/claims/claim-1/retract" && init?.method === "POST") {
+      return json(detailPayload({ status: "retracted" }));
+    }
+    if (url === "/admin/api/claims/claim-1/tags" && init?.method === "POST") {
+      const body = JSON.parse(String(init.body || "{}")) as { tag?: string };
+      return json({ ...detailPayload(), tags: ["admin", "ui", ...(body.tag ? [body.tag] : [])] });
+    }
+    if (url.startsWith("/admin/api/claims/claim-1/tags/") && init?.method === "DELETE") {
+      return json({ ...detailPayload(), tags: ["ui"] });
+    }
     if (url === "/admin/api/claims/claim-1" && init?.method === "PUT") {
       const body = JSON.parse(String(init.body || "{}")) as { canonical_text?: string; value?: unknown };
       return json(detailPayload({
@@ -475,6 +486,125 @@ describe("Admin dashboard interactions", () => {
     expect(candidateText).toContain("Scope: cf-mem");
     expect(candidateText).toContain("Confidence 92%");
     expect(alertMock).not.toHaveBeenCalled();
+  });
+
+  it("supports inline tag add/remove and retract drawers inside the claim dialog", async () => {
+    const { window, fetchMock } = await createDashboard();
+    window.document.querySelector<HTMLButtonElement>("#claim-rows .open-claim")?.click();
+    await vi.waitFor(() => {
+      expect(window.document.querySelectorAll(".detail-section h3").length).toBe(4);
+    });
+
+    // Add tag validates invalid tag inline and submits valid tag.
+    window.document.querySelector<HTMLButtonElement>("#add-tag")?.click();
+    const tagInput = window.document.querySelector<HTMLInputElement>("#add-tag-input")!;
+    tagInput.value = "INVALID TAG!";
+    window.document.querySelector<HTMLFormElement>("#claim-tag-form")?.dispatchEvent(new window.Event("submit", { cancelable: true, bubbles: true }));
+    expect(window.document.querySelector("#tag-form-error")?.hidden).toBe(false);
+    expect(fetchMock.mock.calls.some(([url]) => String(url) === "/admin/api/claims/claim-1/tags")).toBe(false);
+
+    tagInput.value = "backend_rule";
+    window.document.querySelector<HTMLFormElement>("#claim-tag-form")?.dispatchEvent(new window.Event("submit", { cancelable: true, bubbles: true }));
+    await vi.waitFor(() => {
+      expect(fetchMock.mock.calls.some(([url, options]) => String(url) === "/admin/api/claims/claim-1/tags" && options?.method === "POST")).toBe(true);
+    });
+
+    // Remove tag opens inline confirm drawer and sends DELETE.
+    await vi.waitFor(() => {
+      expect(window.document.querySelector<HTMLButtonElement>('.remove-tag[data-tag="admin"]')).not.toBeNull();
+    });
+    window.document.querySelector<HTMLButtonElement>('.remove-tag[data-tag="admin"]')?.click();
+    expect(window.document.querySelector("#claim-remove-tag-form")).not.toBeNull();
+    window.document.querySelector<HTMLFormElement>("#claim-remove-tag-form")?.dispatchEvent(new window.Event("submit", { cancelable: true, bubbles: true }));
+    await vi.waitFor(() => {
+      expect(fetchMock.mock.calls.some(([url, options]) => String(url) === "/admin/api/claims/claim-1/tags/admin" && options?.method === "DELETE")).toBe(true);
+    });
+
+    // Retract opens inline confirm drawer, submits POST, and disables Retract button.
+    window.document.querySelector<HTMLButtonElement>("#retract-claim")?.click();
+    expect(window.document.querySelector("#claim-retract-form")).not.toBeNull();
+    window.document.querySelector<HTMLFormElement>("#claim-retract-form")?.dispatchEvent(new window.Event("submit", { cancelable: true, bubbles: true }));
+    await vi.waitFor(() => {
+      expect(window.document.querySelector<HTMLButtonElement>("#retract-claim")?.disabled).toBe(true);
+    });
+  });
+
+  it("guards in-flight prompt saves, enforces the 20,000-char cap, and warns on unsaved beforeunload", async () => {
+    let resolveSave: ((response: Response) => void) | null = null;
+    const window = new Window({ url: "https://cf-mem.test/admin?view=prompts" });
+    dashboardWindows.push(window);
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      const json = (value: unknown) => new Response(JSON.stringify(value), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+      if (url === "/admin/api/prompts" && init?.method === "PUT") {
+        return await new Promise<Response>((resolve) => {
+          resolveSave = resolve;
+        });
+      }
+      if (url.startsWith("/admin/api/prompts")) {
+        return json({
+          extractor_instructions: "Extract",
+          verifier_instructions: "Verify",
+          is_custom: false,
+          default_extractor_instructions: "Extract",
+          default_verifier_instructions: "Verify"
+        });
+      }
+      if (url.startsWith("/admin/api/overview")) {
+        return json({
+          summary: { claims_total: 0, claims_active: 0, segments_total: 0, segments_pending_deletion: 0, storage_bytes: 0, projects_total: 0, newest_update_at: null },
+          projects: []
+        });
+      }
+      if (url.startsWith("/admin/api/claims?")) return json({ page: 1, page_size: 25, total: 0, claims: [] });
+      return json({ ok: true });
+    });
+    Object.assign(window, { fetch: fetchMock, prompt: vi.fn(), confirm: vi.fn(), alert: vi.fn() });
+    const html = DASHBOARD_HTML.replace(/<script>[\s\S]*<\/script>/, "");
+    window.document.open();
+    window.document.write(html);
+    window.document.close();
+    window.eval(inlineScript());
+    await vi.waitFor(() => {
+      expect(window.document.querySelector<HTMLTextAreaElement>("#extractor-prompt")?.value).toBe("Extract");
+    });
+
+    const extractorInput = window.document.querySelector<HTMLTextAreaElement>("#extractor-prompt")!;
+    const saveButton = window.document.querySelector<HTMLButtonElement>("#save-prompts")!;
+
+    // Over-limit prompt disables Save.
+    extractorInput.value = "a".repeat(20_001);
+    extractorInput.dispatchEvent(new window.Event("input", { bubbles: true }));
+    expect(saveButton.disabled).toBe(true);
+    expect(window.document.getElementById("prompt-status")?.textContent).toContain("20,000");
+
+    // Valid edit marks prompts dirty and triggers beforeunload preventDefault.
+    extractorInput.value = "Edited extractor";
+    extractorInput.dispatchEvent(new window.Event("input", { bubbles: true }));
+    expect(saveButton.disabled).toBe(false);
+    const unloadEvent = new window.Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(unloadEvent);
+    expect(unloadEvent.defaultPrevented).toBe(true);
+
+    // Clicking Save disables button while in-flight, even if user types newer text, and does not clobber newer text.
+    saveButton.click();
+    await vi.waitFor(() => {
+      expect(resolveSave).not.toBeNull();
+    });
+    expect(saveButton.disabled).toBe(true);
+    extractorInput.value = "Newer unsaved edit";
+    extractorInput.dispatchEvent(new window.Event("input", { bubbles: true }));
+    expect(saveButton.disabled).toBe(true);
+
+    resolveSave!(new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } }));
+    await vi.waitFor(() => {
+      expect(saveButton.disabled).toBe(false);
+    });
+    expect(extractorInput.value).toBe("Newer unsaved edit");
+    expect(window.document.getElementById("prompt-status")?.textContent).toContain("Unsaved changes");
   });
 
   it("renders pipeline health metrics and latest failure details in Overview", async () => {

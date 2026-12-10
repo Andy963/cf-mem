@@ -137,10 +137,10 @@ export const DASHBOARD_STYLES = `
     .dialog-head h2 { margin: 0; font-size: 19px; }
     .dialog-actions { flex-wrap: wrap; justify-content: flex-end; }
     .destructive-actions { display: flex; align-items: center; gap: 8px; padding-left: 10px; border-left: 1px solid #7b4646; }
-    .claim-action-panel { flex: 0 0 auto; padding: 16px 18px; border-bottom: 1px solid var(--border); background: #101822; }
+    .claim-action-panel { flex: 0 1 auto; min-height: 0; max-height: 65dvh; overflow-y: auto; padding: 16px 18px; border-bottom: 1px solid var(--border); background: #101822; }
     .inline-form { display: grid; gap: 12px; }
     .inline-form h3 { margin: 0; font-size: 15px; }
-    .inline-form p { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.5; }
+    .inline-form p { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
     .inline-form.danger-form { padding: 14px; border: 1px solid #7b4646; border-radius: 10px; background: #26171b; }
     .inline-field { display: grid; gap: 6px; }
     .inline-field label { color: var(--muted); font-size: 12px; font-weight: 680; }
@@ -186,6 +186,7 @@ export const DASHBOARD_STYLES = `
       .dialog-head { align-items: flex-start; flex-direction: column; }
       .dialog-actions { width: 100%; justify-content: flex-start; }
       .destructive-actions { padding-left: 0; border-left: 0; }
+      .claim-action-panel { max-height: 60dvh; padding: 12px; }
       #claim-detail { max-height: none; padding: 12px; }
     }
 `;

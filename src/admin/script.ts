@@ -9,10 +9,7 @@ export const DASHBOARD_SCRIPT = `
       total: 0,
       pageSize: 25,
       currentClaim: null,
-      currentDetail: null,
-      pendingProjectId: "",
-      openSeq: 0,
-      claims: new Map()
+      openSeq: 0
     };
     let noticeTimer = null;
     const enumLabels = {
@@ -154,7 +151,6 @@ export const DASHBOARD_SCRIPT = `
       if (q) document.getElementById("claim-query").value = q;
       const projectId = params.get("project_id")?.trim() || "";
       if (projectId) {
-        claimState.pendingProjectId = projectId;
         const projectSelect = document.getElementById("claim-project");
         if (![...projectSelect.options].some((option) => option.value === projectId)) {
           projectSelect.add(createOption(projectId, projectId));
@@ -212,7 +208,6 @@ export const DASHBOARD_SCRIPT = `
       };
       const element = ids[key] ? document.getElementById(ids[key]) : null;
       if (element) element.value = "";
-      if (key === "project_id") claimState.pendingProjectId = "";
     }
     function clearAllFilters() {
       for (const key of ["q", "project_id", "category", "status", "type"]) clearFilterKey(key);
@@ -364,14 +359,13 @@ export const DASHBOARD_SCRIPT = `
           rows.append(row);
         }
         const select = document.getElementById("claim-project");
-        const selected = select.value || claimState.pendingProjectId;
+        const selected = select.value;
         select.replaceChildren(createOption("All projects", ""));
         for (const project of data.projects) select.add(createOption(project.project_id, project.project_id));
         if (selected && ![...select.options].some((option) => option.value === selected)) {
           select.add(createOption(selected, selected));
         }
         select.value = selected;
-        claimState.pendingProjectId = "";
         renderActiveFilters();
       } catch (cause) {
         showError(cause instanceof Error ? cause.message : "The dashboard data could not be loaded.");
@@ -499,7 +493,6 @@ export const DASHBOARD_SCRIPT = `
         claimState.page = data.page;
         claimState.total = data.total;
         claimState.pageSize = data.page_size;
-        claimState.claims = new Map(data.claims.map((claim) => [claim.id, claim]));
         const rows = document.getElementById("claim-rows");
         const cards = document.getElementById("claim-cards");
         rows.replaceChildren();
@@ -642,7 +635,6 @@ export const DASHBOARD_SCRIPT = `
     function resetClaimDialogState() {
       claimState.openSeq += 1;
       claimState.currentClaim = null;
-      claimState.currentDetail = null;
       closeActionPanel();
     }
     function closeClaimDialog() {
@@ -661,7 +653,6 @@ export const DASHBOARD_SCRIPT = `
       const claim = data.claim;
       const detail = document.getElementById("claim-detail");
       claimState.currentClaim = claim;
-      claimState.currentDetail = data;
       document.getElementById("retract-claim").disabled = claim.status === "retracted";
       const structuredValue = formatPrettyJson(claim.value_json);
       const summary = createDetailSection("Summary", "detail-summary");
@@ -713,7 +704,6 @@ export const DASHBOARD_SCRIPT = `
       const detail = document.getElementById("claim-detail");
       closeActionPanel();
       claimState.currentClaim = null;
-      claimState.currentDetail = null;
       detail.setAttribute("aria-busy", "true");
       detail.textContent = "Loading claim…";
       if (!dialog.open) dialog.showModal();
@@ -985,10 +975,13 @@ export const DASHBOARD_SCRIPT = `
     function openDeleteDrawer() {
       const claim = claimState.currentClaim;
       if (!claim) return;
+      const preview = claim.canonical_text.length > 160
+        ? claim.canonical_text.slice(0, 159) + "…"
+        : claim.canonical_text;
       openConfirmDrawer({
         formId: "claim-delete-form",
         title: "Delete claim permanently",
-        message: 'Delete claim "' + claim.canonical_text + '" permanently?',
+        message: 'Delete claim "' + preview + '" permanently?',
         submitLabel: "Confirm delete",
         danger: true,
         reasonPlaceholder: "Reason for deletion (optional)",
@@ -1146,6 +1139,7 @@ export const DASHBOARD_SCRIPT = `
 
     let promptDefaults = { extractor: "", verifier: "" };
     let promptBaseline = { extractor: "", verifier: "", isCustom: false, loaded: false };
+    let savingPrompts = false;
     function isPromptsDirty() {
       if (!promptBaseline.loaded) return false;
       return document.getElementById("extractor-prompt").value !== promptBaseline.extractor
@@ -1162,7 +1156,7 @@ export const DASHBOARD_SCRIPT = `
       const extractorLen = updatePromptCounter("extractor-prompt", "extractor-count");
       const verifierLen = updatePromptCounter("verifier-prompt", "verifier-count");
       const overLimit = extractorLen > MAX_PROMPT_CHARS || verifierLen > MAX_PROMPT_CHARS;
-      document.getElementById("save-prompts").disabled = overLimit;
+      document.getElementById("save-prompts").disabled = savingPrompts || overLimit;
       if (overLimit) {
         setText("prompt-status", "Exceeds 20,000 character limit");
         return;
@@ -1201,8 +1195,13 @@ export const DASHBOARD_SCRIPT = `
       event.returnValue = "";
     });
     document.getElementById("save-prompts").addEventListener("click", async () => {
-      const extractor = document.getElementById("extractor-prompt").value.trim();
-      const verifier = document.getElementById("verifier-prompt").value.trim();
+      if (savingPrompts) return;
+      const extractorEl = document.getElementById("extractor-prompt");
+      const verifierEl = document.getElementById("verifier-prompt");
+      const sentRawExtractor = extractorEl.value;
+      const sentRawVerifier = verifierEl.value;
+      const extractor = sentRawExtractor.trim();
+      const verifier = sentRawVerifier.trim();
       if (!extractor || !verifier) {
         showError("Both extractor and verifier prompts must not be empty.");
         return;
@@ -1211,8 +1210,8 @@ export const DASHBOARD_SCRIPT = `
         showError("Each prompt must be at most 20,000 characters.");
         return;
       }
-      const button = document.getElementById("save-prompts");
-      button.disabled = true;
+      savingPrompts = true;
+      updatePromptMeta();
       try {
         const response = await fetch("/admin/api/prompts", {
           method: "PUT",
@@ -1222,15 +1221,15 @@ export const DASHBOARD_SCRIPT = `
         });
         const data = await response.json();
         if (!response.ok) throw new Error(data.error?.message || "Save failed.");
-        document.getElementById("extractor-prompt").value = extractor;
-        document.getElementById("verifier-prompt").value = verifier;
+        if (extractorEl.value === sentRawExtractor) extractorEl.value = extractor;
+        if (verifierEl.value === sentRawVerifier) verifierEl.value = verifier;
         promptBaseline = { extractor, verifier, isCustom: true, loaded: true };
         document.getElementById("reset-prompts-confirm").hidden = true;
-        updatePromptMeta();
         showNotice("Extraction prompts saved.");
       } catch (cause) {
         showError(cause instanceof Error ? cause.message : "Save failed.");
       } finally {
+        savingPrompts = false;
         updatePromptMeta();
       }
     });
