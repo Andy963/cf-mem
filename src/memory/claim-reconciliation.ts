@@ -45,7 +45,11 @@ async function listReadyJobs(env: Env, now: number, limit: number): Promise<Clai
   return result.results;
 }
 
-async function leaseJob(env: Env, candidate: ClaimVectorJob, now: number): Promise<ClaimVectorJob | null> {
+async function leaseJob(
+  env: Env,
+  candidate: Pick<ClaimVectorJob, "project_id" | "claim_id">,
+  now: number,
+): Promise<ClaimVectorJob | null> {
   const leaseToken = crypto.randomUUID();
   const result = await env.DB.prepare(
     `UPDATE memory_claim_vector_jobs
@@ -156,4 +160,33 @@ export async function runClaimVectorReconciliation(
   }
 
   return { processed: repaired + failed, repaired, failed };
+}
+
+/**
+ * Best-effort immediate claim vector sync on the write path. Reuses the
+ * revision-checked D1 outbox lease so concurrent updates or failures safely
+ * fall back to scheduled reconciliation without failing the committed D1 write.
+ */
+export async function reconcileClaimVectorNow(
+  env: Env,
+  projectId: string,
+  claimId: string,
+): Promise<boolean> {
+  if (!env.CLAIMS_INDEX) return false;
+  let job: ClaimVectorJob | null;
+  try {
+    job = await leaseJob(env, { project_id: projectId, claim_id: claimId }, Date.now());
+  } catch (error) {
+    console.warn(`[claim-reconcile] immediate lease failed for ${projectId}/${claimId}: ${errorLabel(error)}`);
+    return false;
+  }
+  if (!job) return false;
+  try {
+    await reconcileJob(env, job);
+    return true;
+  } catch (error) {
+    console.error(`[claim-reconcile] immediate ${job.project_id}/${job.claim_id} attempt=${job.attempt_count + 1} failed: ${errorLabel(error)}`);
+    await recordFailure(env, job, error);
+    return false;
+  }
 }

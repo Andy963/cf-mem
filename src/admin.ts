@@ -10,6 +10,7 @@ import {
   runExtractionTest,
 } from "./memory/profile";
 import { DASHBOARD_HTML } from "./admin/ui";
+import { reconcileClaimVectorNow } from "./memory/claim-reconciliation";
 import { cleanupOrphanSegmentVectors } from "./memory/segment-reconciliation";
 import { adminAccessConfigured, verifyAdminAccess, type AdminIdentity } from "./admin-access";
 
@@ -243,6 +244,7 @@ async function updateAdminClaim(env: Env, actorEmail: string, claimId: string, b
     claimAuditStatement(env, claim, actorEmail, "edit", reason, before, after, mutationAt, mutationToken),
   ]);
   if (results[0].meta.changes === 0) return;
+  await reconcileClaimVectorNow(env, claim.project_id, claim.id);
 }
 
 async function retractAdminClaim(env: Env, actorEmail: string, claimId: string, body: unknown): Promise<void> {
@@ -261,6 +263,7 @@ async function retractAdminClaim(env: Env, actorEmail: string, claimId: string, 
     claimAuditStatement(env, claim, actorEmail, "retract", reason, before, after, mutationAt, mutationToken),
   ]);
   if (results[0].meta.changes === 0) return;
+  await reconcileClaimVectorNow(env, claim.project_id, claim.id);
 }
 
 async function deleteAdminClaim(env: Env, actorEmail: string, claimId: string, body: unknown): Promise<void> {
@@ -289,6 +292,7 @@ async function deleteAdminClaim(env: Env, actorEmail: string, claimId: string, b
       .bind(claim.project_id, claim.id, claim.id, claim.project_id, mutationToken),
   ]);
   if (results[0].meta.changes === 0) return;
+  await reconcileClaimVectorNow(env, claim.project_id, claim.id);
 }
 
 async function mutateAdminTag(env: Env, actorEmail: string, claimId: string, tag: string, add: boolean, body: unknown): Promise<void> {

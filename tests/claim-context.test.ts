@@ -376,4 +376,54 @@ describe("loadMemoryContext semantic retrieval", () => {
     expect(useCount).toBe(1);
     expect(lastUsedAt).toBe(now);
   });
+
+  it("degrades to deterministic claims when Vectorize semantic lookup throws", async () => {
+    mocks.findVectorizedClaimMatches.mockRejectedValueOnce(new Error("vectorize transient error"));
+    mocks.fetchGlobalProfileClaims.mockResolvedValueOnce([
+      {
+        ...createClaim("profile-1"),
+        scope_kind: "user",
+        scope_id: "owner-1",
+        category: "user_profile",
+        type: "profile",
+        applicability: "global",
+      },
+    ]);
+    const ai = {
+      run: vi.fn(async () => ({ data: [[1, 0]] })),
+    } as unknown as Ai;
+    const db = {
+      prepare: vi.fn(() => ({
+        bind: vi.fn(() => ({
+          run: vi.fn(async () => ({ meta: { changes: 1 } })),
+        })),
+      })),
+    } as unknown as D1Database;
+    const env = {
+      AI: ai,
+      DB: db,
+      SEGMENTS_INDEX: {},
+      CLAIMS_INDEX: {},
+    } as unknown as Env;
+    const ctx = { waitUntil: vi.fn() } as unknown as ExecutionContext;
+
+    const result = await loadMemoryContext(
+      env,
+      { projectId: "project-1", namespace: "project:project-1" },
+      {
+        userId: "owner-1",
+        sessionId: null,
+        query: "What preferences and domain facts apply?",
+        types: null,
+        categories: ["user_profile", "domain_fact"],
+        scopeId: null,
+        limit: 5,
+        workspaceId: null,
+        profileOnly: false,
+      },
+      ctx,
+    );
+
+    expect(result.claims.map((claim) => claim.id)).toEqual(["profile-1"]);
+  });
 });

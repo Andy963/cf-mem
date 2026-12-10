@@ -2,7 +2,8 @@ import type { D1Database } from "@cloudflare/workers-types";
 import { describe, expect, it, vi } from "vitest";
 import type { StoredClaimRow } from "../src/db/d1";
 import type { Env, VectorizeIndex } from "../src/env";
-import { runClaimVectorReconciliation } from "../src/memory/claim-reconciliation";
+import { reconcileClaimVectorNow, runClaimVectorReconciliation } from "../src/memory/claim-reconciliation";
+import { mutateClaim } from "../src/memory/claim-store";
 
 interface Job {
   project_id: string;
@@ -279,5 +280,96 @@ describe("runClaimVectorReconciliation", () => {
     });
     expect(jobs.get("project-1:claim-1")?.status).toBe("pending");
     expect(jobs.get("project-1:claim-1")?.revision).toBe(2);
+  });
+
+  it("reconcileClaimVectorNow syncs immediately and clears the outbox row", async () => {
+    const claim = createClaim();
+    const upsert = vi.fn(async () => undefined);
+    const index = { upsert, query: vi.fn(), deleteByIds: vi.fn() } as unknown as VectorizeIndex;
+    const ai = { run: vi.fn(async () => ({ data: [[0.1, 0.2]] })) } as unknown as Ai;
+    const { db, jobs } = createDatabase(claim, createJob());
+
+    await expect(reconcileClaimVectorNow(createEnv(db, index, ai), "project-1", "claim-1")).resolves.toBe(true);
+    expect(upsert).toHaveBeenCalledOnce();
+    expect(jobs.size).toBe(0);
+  });
+
+  it("reconcileClaimVectorNow swallows Vectorize errors and preserves the failed outbox job", async () => {
+    const claim = createClaim();
+    const upsert = vi.fn().mockRejectedValue(new Error("vectorize timeout"));
+    const index = { upsert, query: vi.fn(), deleteByIds: vi.fn() } as unknown as VectorizeIndex;
+    const ai = { run: vi.fn(async () => ({ data: [[0.1, 0.2]] })) } as unknown as Ai;
+    const { db, jobs } = createDatabase(claim, createJob());
+
+    await expect(reconcileClaimVectorNow(createEnv(db, index, ai), "project-1", "claim-1")).resolves.toBe(false);
+    expect(jobs.get("project-1:claim-1")?.status).toBe("failed");
+    expect(jobs.get("project-1:claim-1")?.last_error).toContain("vectorize timeout");
+  });
+
+  it("reconcileClaimVectorNow skips database access when CLAIMS_INDEX is unset", async () => {
+    const prepare = vi.fn();
+    const env = { DB: { prepare } as unknown as D1Database } as Env;
+
+    await expect(reconcileClaimVectorNow(env, "project-1", "claim-1")).resolves.toBe(false);
+    expect(prepare).not.toHaveBeenCalled();
+  });
+
+  it("mutateClaim retract triggers immediate claim vector deletion when CLAIMS_INDEX is configured", async () => {
+    const claim = createClaim("active");
+    const jobs = new Map<string, Job>();
+    const deleteByIds = vi.fn(async () => undefined);
+    const index = { upsert: vi.fn(), query: vi.fn(), deleteByIds } as unknown as VectorizeIndex;
+    const db = {
+      prepare(sql: string) {
+        return {
+          bind(...values: unknown[]) {
+            return {
+              async first<T>() {
+                if (sql.includes("FROM memory_claims")) return { ...claim } as T;
+                if (sql.includes("FROM memory_claim_vector_jobs")) {
+                  const job = jobs.get(`${String(values[0])}:${String(values[1])}`);
+                  return (job?.lease_token === values[2] ? job : null) as T | null;
+                }
+                return null;
+              },
+              async all<T>() {
+                return { results: [] as T[] };
+              },
+              async run() {
+                if (sql.includes("SET status = 'retracted'")) {
+                  claim.status = "retracted";
+                  jobs.set("project-1:claim-1", createJob({ operation: "delete", next_attempt_at: Number(values[1]) }));
+                  return { meta: { changes: 1 } };
+                }
+                if (sql.includes("SET status = 'processing'")) {
+                  const job = jobs.get(`${String(values[3])}:${String(values[4])}`);
+                  if (!job) return { meta: { changes: 0 } };
+                  job.status = "processing";
+                  job.lease_token = String(values[0]);
+                  job.lease_expires_at = Number(values[1]);
+                  return { meta: { changes: 1 } };
+                }
+                if (sql.startsWith("DELETE FROM memory_claim_vector_jobs")) {
+                  jobs.delete(`${String(values[0])}:${String(values[1])}`);
+                  return { meta: { changes: 1 } };
+                }
+                return { meta: { changes: 0 } };
+              },
+            };
+          },
+        };
+      },
+    } as unknown as D1Database;
+
+    const env = createEnv(db, index, { run: vi.fn() } as unknown as Ai);
+    const result = await mutateClaim(
+      env,
+      { projectId: "project-1", namespace: "project:project-1" },
+      { operation: "retract", claimId: "claim-1" },
+    );
+
+    expect(result.status).toBe("retracted");
+    expect(deleteByIds).toHaveBeenCalledWith(["claim-1"]);
+    expect(jobs.size).toBe(0);
   });
 });

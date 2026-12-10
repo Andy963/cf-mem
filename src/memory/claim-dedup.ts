@@ -27,6 +27,7 @@ const DEFAULT_TOP_K = 12;
 const DEDUP_LLM_TIMEOUT_MS = 15_000;
 const DEDUP_LOCK_TTL_MS = 120_000;
 const DEDUP_EMBEDDING_BATCH_SIZE = 32;
+const VECTORIZE_VISIBILITY_WINDOW_MS = 60_000;
 
 type ExtractorProtocol = "chat_completions" | "responses";
 
@@ -145,6 +146,23 @@ export async function isSemanticScopeSnapshotCurrent(
   return semanticScopeSnapshotsEqual(snapshot, semanticScopeSnapshot(currentClaims));
 }
 
+async function fetchPendingClaimVectorJobIds(db: D1Database, projectId: string): Promise<Set<string> | null> {
+  try {
+    const result = await db.prepare(
+      "SELECT claim_id FROM memory_claim_vector_jobs WHERE project_id = ?",
+    ).bind(projectId).all<{ claim_id?: unknown }>();
+    const ids = new Set<string>();
+    for (const row of result.results) {
+      if (typeof row.claim_id === "string" && row.claim_id) ids.add(row.claim_id);
+    }
+    return ids;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (/no such table/i.test(message)) return null;
+    throw error;
+  }
+}
+
 async function findNearestSemanticMatch(
   env: Env,
   db: D1Database,
@@ -184,11 +202,20 @@ async function findNearestSemanticMatch(
     if (!best || match.score > best.score) best = { claim: row, score: match.score };
   }
 
-  // Vectorize writes are durable before they become query-visible. Compare
-  // D1 rows that are not visible in Vectorize yet so a just-created claim
-  // cannot race into a semantic duplicate.
+  // Vectorize writes are durable before they become query-visible, and claims
+  // with an unfinished outbox job are not indexed yet. Re-embed only those
+  // unmatched claims instead of every historical row that ranked outside topK.
   const vectorizedIds = new Set(usableMatches.map((match) => match.id));
-  const pendingCandidates = candidates.filter((candidate) => !vectorizedIds.has(candidate.id));
+  const unmatchedCandidates = candidates.filter((candidate) => !vectorizedIds.has(candidate.id));
+  let pendingCandidates: StoredClaimRow[] = [];
+  if (unmatchedCandidates.length > 0) {
+    const pendingJobIds = await fetchPendingClaimVectorJobIds(db, projectId);
+    pendingCandidates = pendingJobIds === null
+      ? unmatchedCandidates
+      : unmatchedCandidates.filter((candidate) =>
+        pendingJobIds.has(candidate.id) || now - candidate.updated_at <= VECTORIZE_VISIBILITY_WINDOW_MS,
+      );
+  }
   if (pendingCandidates.length > 0) {
     for (const batchStart of Array.from(
       { length: Math.ceil(pendingCandidates.length / DEDUP_EMBEDDING_BATCH_SIZE) },
