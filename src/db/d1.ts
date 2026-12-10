@@ -81,17 +81,19 @@ export async function fetchByIds(db: D1Database, projectId: string, ids: string[
 export async function upsertSegments(db: D1Database, items: PreparedIndexItem[], now: number, expiresAt: number): Promise<void> {
   if (items.length === 0) return;
 
+  const encoder = new TextEncoder();
   const statements: D1PreparedStatement[] = [];
   for (const item of items) {
+    const byteSize = encoder.encode(item.text).length + encoder.encode(item.metadataJson).length;
     statements.push(
       db.prepare(
-        "INSERT INTO memory_segments (id, project_id, text, content_hash, metadata_json, session_id, tape, created_at, updated_at, expires_at, deletion_state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active') " +
-          "ON CONFLICT(id) DO UPDATE SET text=excluded.text, content_hash=excluded.content_hash, metadata_json=excluded.metadata_json, session_id=excluded.session_id, tape=excluded.tape, updated_at=excluded.updated_at, expires_at=excluded.expires_at, deletion_state='active' " +
+        "INSERT INTO memory_segments (id, project_id, text, content_hash, metadata_json, session_id, tape, created_at, updated_at, expires_at, deletion_state, byte_size) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?) " +
+          "ON CONFLICT(id) DO UPDATE SET text=excluded.text, content_hash=excluded.content_hash, metadata_json=excluded.metadata_json, session_id=excluded.session_id, tape=excluded.tape, updated_at=excluded.updated_at, expires_at=excluded.expires_at, deletion_state='active', byte_size=excluded.byte_size " +
           // Ids already carry a `project:<id>:` prefix so a cross-project collision
           // is not reachable today; the guard keeps that from silently becoming a
           // project takeover if the id scheme ever changes.
           "WHERE memory_segments.project_id = excluded.project_id",
-      ).bind(item.id, item.projectId, item.text, item.contentHash, item.metadataJson, item.sessionId, item.tape, now, now, expiresAt),
+      ).bind(item.id, item.projectId, item.text, item.contentHash, item.metadataJson, item.sessionId, item.tape, now, now, expiresAt, byteSize),
       // Re-indexing a segment cancels any pending deletion for it. Paired with
       // its insert (rather than issuing one round trip per item afterwards) so
       // the even-sized batch chunks never split a pair.

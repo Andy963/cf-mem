@@ -12,9 +12,16 @@ import { runClaimVectorReconciliation } from "./memory/claim-reconciliation";
 import { runSegmentVectorReconciliation } from "./memory/segment-reconciliation";
 
 // Each job runs up to three sequential extractor calls with a 60s timeout each,
-// so two jobs is ~6 minutes worst case — within the waitUntil budget while
-// keeping the cron batch bounded at the current 15-minute interval.
-const PROFILE_JOBS_PER_TICK = 2;
+// so two jobs by default stays safely within the waitUntil budget while allowing
+// operators to raise throughput up to MAX_PROFILE_JOBS_PER_TICK during recovery.
+const DEFAULT_PROFILE_JOBS_PER_TICK = 2;
+const MAX_PROFILE_JOBS_PER_TICK = 10;
+
+export function profileJobsPerTick(env: Pick<Env, "PROFILE_JOBS_PER_TICK">): number {
+  const parsed = Number(env.PROFILE_JOBS_PER_TICK);
+  if (!Number.isInteger(parsed) || parsed < 1) return DEFAULT_PROFILE_JOBS_PER_TICK;
+  return Math.min(parsed, MAX_PROFILE_JOBS_PER_TICK);
+}
 
 async function validateRequestProjectId(request: Request, projectId: string): Promise<void> {
   if (request.method.toUpperCase() === "GET") return;
@@ -113,7 +120,7 @@ export default {
           console.error(`[cron] retention_sweep failed: ${error instanceof Error ? error.message : String(error)}`);
         }))
         .then(() => Promise.allSettled([
-          processProfileJobs(env, PROFILE_JOBS_PER_TICK),
+          processProfileJobs(env, profileJobsPerTick(env)),
           runClaimVectorReconciliation(env),
           runSegmentVectorReconciliation(env),
         ]))

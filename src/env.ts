@@ -56,6 +56,7 @@ export interface Env {
   PROFILE_BATCH_MAX_CHARS?: string;
   PROFILE_BATCH_MAX_SEGMENTS?: string;
   PROFILE_BATCH_IDLE_MS?: string;
+  PROFILE_JOBS_PER_TICK?: string;
   CORS_ALLOW_ORIGIN?: string;
   ADMIN_ALLOWED_EMAIL?: string;
   ADMIN_ACCESS_TEAM_DOMAIN?: string;

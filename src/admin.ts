@@ -404,61 +404,124 @@ async function getPipelineHealth(env: Env): Promise<PipelineHealth> {
   };
 }
 
+interface ClaimProjectAggregateRow {
+  project_id: string | null;
+  claims_total: number;
+  claims_active: number;
+  newest_update_at: number | null;
+}
+
+interface SegmentProjectAggregateRow {
+  project_id: string | null;
+  segments_total: number;
+  segments_pending_deletion: number;
+  storage_bytes: number;
+  newest_update_at: number | null;
+}
+
+function maxTimestamp(left: number | null, right: number | null): number | null {
+  if (left === null) return right;
+  if (right === null) return left;
+  return Math.max(left, right);
+}
+
 async function getOverview(env: Env): Promise<{ summary: OverviewRow; projects: ProjectRow[]; pipeline: PipelineHealth }> {
-  const [summary, projects, pipeline] = await Promise.all([
+  const [claimGroups, segmentGroups, pipeline] = await Promise.all([
     env.DB.prepare(
-      `WITH project_ids AS (
-         SELECT project_id FROM memory_claims
-         UNION
-         SELECT project_id FROM memory_segments
-       )
-       SELECT
-         (SELECT COUNT(*) FROM memory_claims) AS claims_total,
-         (SELECT COUNT(*) FROM memory_claims WHERE status = 'active') AS claims_active,
-         (SELECT COUNT(*) FROM memory_segments WHERE deletion_state = 'active') AS segments_total,
-         (SELECT COUNT(*) FROM memory_segments WHERE deletion_state = 'pending_delete') AS segments_pending_deletion,
-         (SELECT COALESCE(SUM(LENGTH(CAST(text AS BLOB)) + LENGTH(CAST(metadata_json AS BLOB))), 0) FROM memory_segments WHERE deletion_state = 'active') AS storage_bytes,
-         (SELECT COUNT(*) FROM project_ids) AS projects_total,
-         (SELECT MAX(updated_at) FROM (
-           SELECT updated_at FROM memory_claims
-           UNION ALL
-           SELECT updated_at FROM memory_segments
-         )) AS newest_update_at`,
-    ).first<OverviewRow>(),
-    env.DB.prepare(
-      `WITH project_ids AS (
-         SELECT project_id FROM memory_claims
-         UNION
-         SELECT project_id FROM memory_segments
-       )
-       SELECT
+      `SELECT
          project_id,
-         (SELECT COUNT(*) FROM memory_claims WHERE project_id = project_ids.project_id) AS claims_total,
-         (SELECT COUNT(*) FROM memory_segments WHERE project_id = project_ids.project_id AND deletion_state = 'active') AS segments_total,
-         (SELECT COALESCE(SUM(LENGTH(CAST(text AS BLOB)) + LENGTH(CAST(metadata_json AS BLOB))), 0) FROM memory_segments WHERE project_id = project_ids.project_id AND deletion_state = 'active') AS storage_bytes,
-         (SELECT MAX(updated_at) FROM (
-           SELECT updated_at FROM memory_claims WHERE project_id = project_ids.project_id
-           UNION ALL
-           SELECT updated_at FROM memory_segments WHERE project_id = project_ids.project_id
-         )) AS newest_update_at
-       FROM project_ids
-       ORDER BY newest_update_at DESC
-       LIMIT 50`,
-    ).all<ProjectRow>(),
+         COUNT(*) AS claims_total,
+         SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS claims_active,
+         MAX(updated_at) AS newest_update_at
+       FROM memory_claims
+       GROUP BY project_id`,
+    ).all<ClaimProjectAggregateRow>(),
+    env.DB.prepare(
+      `SELECT
+         project_id,
+         SUM(CASE WHEN deletion_state = 'active' THEN 1 ELSE 0 END) AS segments_total,
+         SUM(CASE WHEN deletion_state = 'pending_delete' THEN 1 ELSE 0 END) AS segments_pending_deletion,
+         COALESCE(SUM(CASE WHEN deletion_state = 'active' THEN byte_size ELSE 0 END), 0) AS storage_bytes,
+         MAX(updated_at) AS newest_update_at
+       FROM memory_segments
+       GROUP BY project_id`,
+    ).all<SegmentProjectAggregateRow>(),
     getPipelineHealth(env),
   ]);
 
-  return {
-    summary: summary ?? {
-      claims_total: 0,
-      claims_active: 0,
+  const projectsById = new Map<string, ProjectRow>();
+  let claimsTotal = 0;
+  let claimsActive = 0;
+  let segmentsTotal = 0;
+  let segmentsPendingDeletion = 0;
+  let storageBytes = 0;
+  let newestUpdateAt: number | null = null;
+
+  for (const row of claimGroups.results) {
+    const total = Number(row.claims_total ?? 0);
+    const active = Number(row.claims_active ?? 0);
+    const updatedAt = row.newest_update_at === null || row.newest_update_at === undefined ? null : Number(row.newest_update_at);
+    claimsTotal += total;
+    claimsActive += active;
+    newestUpdateAt = maxTimestamp(newestUpdateAt, updatedAt);
+    if (!row.project_id) continue;
+    projectsById.set(row.project_id, {
+      project_id: row.project_id,
+      claims_total: total,
       segments_total: 0,
-      segments_pending_deletion: 0,
       storage_bytes: 0,
-      projects_total: 0,
-      newest_update_at: null,
+      newest_update_at: updatedAt,
+    });
+  }
+
+  for (const row of segmentGroups.results) {
+    const segTotal = Number(row.segments_total ?? 0);
+    const pendingDel = Number(row.segments_pending_deletion ?? 0);
+    const bytes = Number(row.storage_bytes ?? 0);
+    const updatedAt = row.newest_update_at === null || row.newest_update_at === undefined ? null : Number(row.newest_update_at);
+    segmentsTotal += segTotal;
+    segmentsPendingDeletion += pendingDel;
+    storageBytes += bytes;
+    newestUpdateAt = maxTimestamp(newestUpdateAt, updatedAt);
+    if (!row.project_id) continue;
+    const existing = projectsById.get(row.project_id);
+    if (existing) {
+      existing.segments_total = segTotal;
+      existing.storage_bytes = bytes;
+      existing.newest_update_at = maxTimestamp(existing.newest_update_at, updatedAt);
+    } else {
+      projectsById.set(row.project_id, {
+        project_id: row.project_id,
+        claims_total: 0,
+        segments_total: segTotal,
+        storage_bytes: bytes,
+        newest_update_at: updatedAt,
+      });
+    }
+  }
+
+  const projects = [...projectsById.values()]
+    .sort((left, right) => {
+      if (left.newest_update_at === right.newest_update_at) {
+        return left.project_id.localeCompare(right.project_id);
+      }
+      if (left.newest_update_at === null) return 1;
+      if (right.newest_update_at === null) return -1;
+      return right.newest_update_at - left.newest_update_at;
+    })
+    .slice(0, 50);
+
+  return {
+    summary: {
+      claims_total: claimsTotal,
+      claims_active: claimsActive,
+      segments_total: segmentsTotal,
+      segments_pending_deletion: segmentsPendingDeletion,
+      storage_bytes: storageBytes,
+      projects_total: projectsById.size,
+      newest_update_at: newestUpdateAt,
     },
-    projects: projects.results,
+    projects,
     pipeline,
   };
 }
