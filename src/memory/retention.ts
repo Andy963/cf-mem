@@ -317,12 +317,23 @@ async function queueOrphanedPendingDeletes(env: Env, now: number): Promise<numbe
   const statements = result.results.map((row) =>
     env.DB
       .prepare(
-        "INSERT OR IGNORE INTO memory_deletion_jobs (id, project_id, resource_type, resource_id, reason, status, attempt_count, last_error, created_at, updated_at) VALUES (?, ?, 'segment', ?, 'expired', 'pending', 0, NULL, ?, ?)",
+        `INSERT OR IGNORE INTO memory_deletion_jobs (
+           id, project_id, resource_type, resource_id, reason, status, attempt_count, last_error, created_at, updated_at
+         )
+         SELECT ?, ?, 'segment', ?, 'expired', 'pending', 0, NULL, ?, ?
+         WHERE EXISTS (
+           SELECT 1 FROM memory_segments
+           WHERE project_id = ? AND id = ? AND deletion_state = 'pending_delete'
+         )`,
       )
-      .bind(deletionJobId(), row.project_id, row.id, now, now),
+      .bind(deletionJobId(), row.project_id, row.id, now, now, row.project_id, row.id),
   );
-  for (const batch of chunkArray(statements, 50)) await env.DB.batch(batch);
-  return result.results.length;
+  let queued = 0;
+  for (const batch of chunkArray(statements, 50)) {
+    const results = await env.DB.batch(batch);
+    for (const entry of results) queued += Number(entry.meta?.changes ?? 0);
+  }
+  return queued;
 }
 
 export async function runRetentionSweep(env: Env): Promise<{ queued: number; deleted: number; failed: number }> {

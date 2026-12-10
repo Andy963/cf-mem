@@ -74,7 +74,11 @@ describe("runRetentionSweep orphaned pending_delete healing", () => {
       },
       async run() {
         if (sql.includes("INSERT OR IGNORE INTO memory_deletion_jobs")) {
-          const [id, projectId, resourceId] = values;
+          const [id, projectId, resourceId, , , guardProjectId, guardSegmentId] = values;
+          const row = segments.get(String(guardSegmentId));
+          if (!row || row.project_id !== String(guardProjectId) || row.deletion_state !== "pending_delete") {
+            return { meta: { changes: 0 } };
+          }
           deletionJobs.set(String(id), {
             id: String(id),
             project_id: String(projectId),

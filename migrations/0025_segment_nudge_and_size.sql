@@ -21,3 +21,9 @@ CREATE INDEX IF NOT EXISTS idx_memory_segments_nudge
 -- segment aggregations.
 CREATE INDEX IF NOT EXISTS idx_memory_segments_project_state_bytes
   ON memory_segments (project_id, deletion_state, byte_size, updated_at);
+
+-- Partial covering index for orphaned pending_delete recovery so steady-state
+-- retention ticks read zero rows instead of scanning idx_memory_segments_updated_at.
+CREATE INDEX IF NOT EXISTS idx_memory_segments_pending_delete
+  ON memory_segments (updated_at, project_id, id)
+  WHERE deletion_state = 'pending_delete';
