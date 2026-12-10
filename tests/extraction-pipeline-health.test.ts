@@ -79,17 +79,6 @@ describe("GET /admin/api/overview pipeline health", () => {
       prepare(sql: string) {
         return {
           async first() {
-            if (sql.includes("AS claims_total")) {
-              return {
-                claims_total: 10,
-                claims_active: 8,
-                segments_total: 20,
-                segments_pending_deletion: 1,
-                storage_bytes: 4096,
-                projects_total: 2,
-                newest_update_at: now,
-              };
-            }
             if (sql.includes("FROM llm_breaker_state")) {
               return {
                 consecutive_failures: 4,
@@ -107,6 +96,22 @@ describe("GET /admin/api/overview pipeline health", () => {
             return null;
           },
           async all() {
+            if (sql.includes("FROM memory_claims") && sql.includes("GROUP BY project_id")) {
+              return {
+                results: [
+                  { project_id: "ads", claims_total: 7, claims_active: 6, newest_update_at: now - 2_000 },
+                  { project_id: "cf-mem", claims_total: 3, claims_active: 2, newest_update_at: now },
+                ],
+              };
+            }
+            if (sql.includes("FROM memory_segments") && sql.includes("GROUP BY project_id")) {
+              return {
+                results: [
+                  { project_id: "ads", segments_total: 15, segments_pending_deletion: 1, storage_bytes: 3072, newest_update_at: now - 1_000 },
+                  { project_id: "cf-mem", segments_total: 5, segments_pending_deletion: 0, storage_bytes: 1024, newest_update_at: now - 3_000 },
+                ],
+              };
+            }
             if (sql.includes("FROM profile_extraction_jobs GROUP BY status")) {
               return {
                 results: [
@@ -142,6 +147,16 @@ describe("GET /admin/api/overview pipeline health", () => {
     expect(response.status).toBe(200);
     const body = await response.json() as {
       ok: boolean;
+      summary: {
+        claims_total: number;
+        claims_active: number;
+        segments_total: number;
+        segments_pending_deletion: number;
+        storage_bytes: number;
+        projects_total: number;
+        newest_update_at: number | null;
+      };
+      projects: Array<{ project_id: string; claims_total: number; segments_total: number; storage_bytes: number; newest_update_at: number | null }>;
       pipeline: {
         llm_breaker: { is_open: boolean; consecutive_failures: number; last_error: string | null };
         extraction_jobs: { pending: number; failed: number; dead: number; completed: number; latest_failure_error: string | null };
@@ -150,6 +165,16 @@ describe("GET /admin/api/overview pipeline health", () => {
       };
     };
     expect(body.ok).toBe(true);
+    expect(body.summary).toEqual({
+      claims_total: 10,
+      claims_active: 8,
+      segments_total: 20,
+      segments_pending_deletion: 1,
+      storage_bytes: 4096,
+      projects_total: 2,
+      newest_update_at: now,
+    });
+    expect(body.projects.map((project) => project.project_id)).toEqual(["cf-mem", "ads"]);
     expect(body.pipeline.llm_breaker.is_open).toBe(true);
     expect(body.pipeline.llm_breaker.consecutive_failures).toBe(4);
     expect(body.pipeline.llm_breaker.last_error).toBe("config_http_400");
@@ -173,20 +198,15 @@ describe("GET /admin/api/overview pipeline health", () => {
       prepare(sql: string) {
         return {
           async first() {
-            if (sql.includes("AS claims_total")) {
-              return {
-                claims_total: 1,
-                claims_active: 1,
-                segments_total: 0,
-                segments_pending_deletion: 0,
-                storage_bytes: 0,
-                projects_total: 1,
-                newest_update_at: null,
-              };
-            }
             throw new Error("D1_ERROR: no such table: llm_breaker_state");
           },
           async all() {
+            if (sql.includes("FROM memory_claims") && sql.includes("GROUP BY project_id")) {
+              return { results: [{ project_id: "cf-mem", claims_total: 1, claims_active: 1, newest_update_at: null }] };
+            }
+            if (sql.includes("FROM memory_segments") && sql.includes("GROUP BY project_id")) {
+              return { results: [] };
+            }
             if (sql.includes("FROM profile_extraction_jobs")) {
               throw new Error("D1_ERROR: no such table: profile_extraction_jobs");
             }

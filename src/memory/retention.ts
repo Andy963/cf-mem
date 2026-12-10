@@ -124,7 +124,7 @@ async function queueExpiredSegments(env: Env, now: number): Promise<number> {
 async function queueQuotaSegments(env: Env, projectId: string, now: number): Promise<number> {
   const sizeResult = await env.DB
     .prepare(
-      "SELECT COALESCE(SUM(LENGTH(CAST(id AS BLOB)) + LENGTH(CAST(text AS BLOB)) + LENGTH(CAST(content_hash AS BLOB)) + LENGTH(CAST(metadata_json AS BLOB))), 0) AS logical_bytes FROM memory_segments WHERE project_id = ? AND deletion_state = 'active'",
+      "SELECT COALESCE(SUM(byte_size), 0) AS logical_bytes FROM memory_segments WHERE project_id = ? AND deletion_state = 'active'",
     )
     .bind(projectId)
     .first<{ logical_bytes: number }>();
@@ -133,7 +133,7 @@ async function queueQuotaSegments(env: Env, projectId: string, now: number): Pro
 
   const candidates = await env.DB
     .prepare(
-      `SELECT id, project_id, LENGTH(CAST(id AS BLOB)) + LENGTH(CAST(text AS BLOB)) + LENGTH(CAST(content_hash AS BLOB)) + LENGTH(CAST(metadata_json AS BLOB)) AS logical_bytes
+      `SELECT id, project_id, byte_size AS logical_bytes
        FROM memory_segments
        WHERE project_id = ?
          AND deletion_state = 'active'
@@ -289,15 +289,52 @@ export async function scheduleProjectRetention(env: Env, projectId: string): Pro
   return await queueQuotaSegments(env, projectId, Date.now());
 }
 
+/**
+ * Re-queues segments stranded in `pending_delete` without a matching deletion
+ * job (for example after a partial multi-chunk failure or legacy cleanup bug)
+ * so they do not remain stuck in D1 indefinitely.
+ */
+async function queueOrphanedPendingDeletes(env: Env, now: number): Promise<number> {
+  const result = await env.DB
+    .prepare(
+      `SELECT s.id, s.project_id
+       FROM memory_segments AS s
+       WHERE s.deletion_state = 'pending_delete'
+         AND s.project_id IS NOT NULL
+         AND NOT EXISTS (
+           SELECT 1
+           FROM memory_deletion_jobs AS j
+           WHERE j.project_id = s.project_id
+             AND j.resource_type = 'segment'
+             AND j.resource_id = s.id
+         )
+       ORDER BY s.updated_at ASC
+       LIMIT ?`,
+    )
+    .bind(DELETE_BATCH_SIZE)
+    .all<{ id: string; project_id: string }>();
+  if (result.results.length === 0) return 0;
+  const statements = result.results.map((row) =>
+    env.DB
+      .prepare(
+        "INSERT OR IGNORE INTO memory_deletion_jobs (id, project_id, resource_type, resource_id, reason, status, attempt_count, last_error, created_at, updated_at) VALUES (?, ?, 'segment', ?, 'expired', 'pending', 0, NULL, ?, ?)",
+      )
+      .bind(deletionJobId(), row.project_id, row.id, now, now),
+  );
+  for (const batch of chunkArray(statements, 50)) await env.DB.batch(batch);
+  return result.results.length;
+}
+
 export async function runRetentionSweep(env: Env): Promise<{ queued: number; deleted: number; failed: number }> {
   const now = Date.now();
   const expired = await queueExpiredSegments(env, now);
   const projects = await env.DB.prepare("SELECT DISTINCT project_id FROM memory_segments WHERE deletion_state = 'active'").all<{ project_id: string }>();
   let quota = 0;
   for (const project of projects.results) quota += await queueQuotaSegments(env, project.project_id, now);
+  const orphaned = await queueOrphanedPendingDeletes(env, now);
   const proposed = await queueStaleProposedClaims(env, now);
   const processed = await processDeletionJobs(env);
-  return { queued: expired + quota + proposed, ...processed };
+  return { queued: expired + quota + orphaned + proposed, ...processed };
 }
 
 /**

@@ -120,8 +120,7 @@ export async function runNudgeExtractionScan(env: Env): Promise<NudgeScanResult>
        AND extracted_at IS NULL
        AND extract_failed_count < ${MAX_FAILED_ATTEMPTS}
        AND created_at <= ?
-       AND json_valid(metadata_json) = 1
-       AND json_extract(metadata_json, '$.kind') = 'user'
+       AND CASE WHEN json_valid(metadata_json) = 1 THEN json_extract(metadata_json, '$.kind') END = 'user'
      ORDER BY created_at ASC
      LIMIT ?`,
   ).bind(now - minAgeMs, maxSegments).all<NudgeCandidateRow>();
