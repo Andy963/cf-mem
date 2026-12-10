@@ -121,10 +121,13 @@ async function resetBreakerStateBestEffort(db: D1Database, state: BreakerRow, no
   }
 }
 
-// Classifies an error for the breaker. Network failures, timeouts, HTTP 5xx
-// and 429 count; HTTP 4xx from our own bad request (400/401/403/422) does NOT
-// — retrying those against a healthy provider would be pointless, but opening
-// the breaker for them would block unrelated work that happens to be valid.
+const PROVIDER_CONFIG_ERROR_PATTERN =
+  /\b(model_not_found|unknown provider for model|invalid_api_key|authentication_error|no such model)\b/i;
+
+// Classifies an error for the breaker. Network failures, timeouts, HTTP 5xx,
+// HTTP 429, and provider-wide auth/model misconfigurations count; per-request
+// HTTP 4xx errors (e.g. generic 400/422 payload errors) do NOT — opening the
+// breaker for one malformed request would block unrelated valid work.
 export function classifyBreakerFailure(error: unknown): string | null {
   const label = error instanceof Error ? error.message : String(error);
   if (/abort|timeout|network|fetch failed|econnreset|socket/i.test(label)) return `transport:${label}`.slice(0, 200);
@@ -132,6 +135,10 @@ export function classifyBreakerFailure(error: unknown): string | null {
   if (httpMatch) {
     const status = Number(httpMatch[1]);
     if (status === 429 || status >= 500) return `http_${status}`;
+    if (status === 401 || status === 403) return `config_http_${status}`;
+    if ((status === 400 || status === 404) && PROVIDER_CONFIG_ERROR_PATTERN.test(label)) {
+      return `config_http_${status}`;
+    }
     return null;
   }
   // Response-missing-content and JSON-parse failures are provider-side quality

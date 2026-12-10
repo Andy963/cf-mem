@@ -31,6 +31,53 @@ interface ProjectRow {
   newest_update_at: number | null;
 }
 
+interface BreakerStateRow {
+  consecutive_failures: number;
+  open_until_at: number | null;
+  last_error: string | null;
+  updated_at: number | null;
+}
+
+interface StatusCountRow {
+  status: string;
+  cnt: number;
+}
+
+interface LatestJobFailureRow {
+  last_error: string | null;
+  updated_at: number | null;
+}
+
+interface CountRow {
+  cnt: number;
+}
+
+export interface PipelineHealth {
+  llm_breaker: {
+    consecutive_failures: number;
+    open_until_at: number | null;
+    is_open: boolean;
+    last_error: string | null;
+    updated_at: number | null;
+  };
+  extraction_jobs: {
+    pending: number;
+    processing: number;
+    failed: number;
+    dead: number;
+    completed: number;
+    latest_failure_error: string | null;
+    latest_failure_at: number | null;
+  };
+  vector_jobs: {
+    claim_pending_or_failed: number;
+    segment_pending_or_failed: number;
+  };
+  deletion_jobs: {
+    pending_or_failed: number;
+  };
+}
+
 const CLAIM_STATUSES = ["active", "superseded", "retracted", "proposed"] as const;
 const CLAIM_TYPES = ["preference", "instruction", "decision", "profile"] as const;
 const CLAIM_PAGE_SIZE = 25;
@@ -278,8 +325,83 @@ async function mutateAdminTag(env: Env, actorEmail: string, claimId: string, tag
   }
 }
 
-async function getOverview(env: Env): Promise<{ summary: OverviewRow; projects: ProjectRow[] }> {
-  const [summary, projects] = await Promise.all([
+async function queryFirstOptional<T>(statement: D1PreparedStatement): Promise<T | null> {
+  try {
+    return await statement.first<T>();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (/no such table/i.test(message)) return null;
+    throw error;
+  }
+}
+
+async function queryAllOptional<T>(statement: D1PreparedStatement): Promise<T[]> {
+  try {
+    const result = await statement.all<T>();
+    return result.results;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (/no such table/i.test(message)) return [];
+    throw error;
+  }
+}
+
+async function getPipelineHealth(env: Env): Promise<PipelineHealth> {
+  const now = Date.now();
+  const [breaker, extractionCounts, latestFailure, claimVectorJobs, segmentVectorJobs, deletionJobs] = await Promise.all([
+    queryFirstOptional<BreakerStateRow>(
+      env.DB.prepare("SELECT consecutive_failures, open_until_at, last_error, updated_at FROM llm_breaker_state WHERE id = 1"),
+    ),
+    queryAllOptional<StatusCountRow>(
+      env.DB.prepare("SELECT status, COUNT(*) AS cnt FROM profile_extraction_jobs GROUP BY status"),
+    ),
+    queryFirstOptional<LatestJobFailureRow>(
+      env.DB.prepare(
+        "SELECT last_error, updated_at FROM profile_extraction_jobs WHERE status IN ('failed', 'dead') AND last_error IS NOT NULL ORDER BY updated_at DESC LIMIT 1",
+      ),
+    ),
+    queryFirstOptional<CountRow>(
+      env.DB.prepare("SELECT COUNT(*) AS cnt FROM memory_claim_vector_jobs WHERE status IN ('pending', 'failed')"),
+    ),
+    queryFirstOptional<CountRow>(
+      env.DB.prepare("SELECT COUNT(*) AS cnt FROM memory_segment_vector_jobs WHERE status IN ('pending', 'failed')"),
+    ),
+    queryFirstOptional<CountRow>(
+      env.DB.prepare("SELECT COUNT(*) AS cnt FROM memory_deletion_jobs WHERE status IN ('pending', 'failed')"),
+    ),
+  ]);
+
+  const countsByStatus = new Map(extractionCounts.map((row) => [row.status, Number(row.cnt ?? 0)]));
+  const openUntilAt = breaker?.open_until_at ?? null;
+  return {
+    llm_breaker: {
+      consecutive_failures: Number(breaker?.consecutive_failures ?? 0),
+      open_until_at: openUntilAt,
+      is_open: openUntilAt !== null && openUntilAt > now,
+      last_error: breaker?.last_error ?? null,
+      updated_at: breaker?.updated_at ?? null,
+    },
+    extraction_jobs: {
+      pending: countsByStatus.get("pending") ?? 0,
+      processing: countsByStatus.get("processing") ?? 0,
+      failed: countsByStatus.get("failed") ?? 0,
+      dead: countsByStatus.get("dead") ?? 0,
+      completed: countsByStatus.get("completed") ?? 0,
+      latest_failure_error: latestFailure?.last_error ?? null,
+      latest_failure_at: latestFailure?.updated_at ?? null,
+    },
+    vector_jobs: {
+      claim_pending_or_failed: Number(claimVectorJobs?.cnt ?? 0),
+      segment_pending_or_failed: Number(segmentVectorJobs?.cnt ?? 0),
+    },
+    deletion_jobs: {
+      pending_or_failed: Number(deletionJobs?.cnt ?? 0),
+    },
+  };
+}
+
+async function getOverview(env: Env): Promise<{ summary: OverviewRow; projects: ProjectRow[]; pipeline: PipelineHealth }> {
+  const [summary, projects, pipeline] = await Promise.all([
     env.DB.prepare(
       `WITH project_ids AS (
          SELECT project_id FROM memory_claims
@@ -319,6 +441,7 @@ async function getOverview(env: Env): Promise<{ summary: OverviewRow; projects: 
        ORDER BY newest_update_at DESC
        LIMIT 50`,
     ).all<ProjectRow>(),
+    getPipelineHealth(env),
   ]);
 
   return {
@@ -332,6 +455,7 @@ async function getOverview(env: Env): Promise<{ summary: OverviewRow; projects: 
       newest_update_at: null,
     },
     projects: projects.results,
+    pipeline,
   };
 }
 

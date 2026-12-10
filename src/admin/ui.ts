@@ -51,6 +51,8 @@ export const DASHBOARD_HTML = `<!doctype html>
     .panel { margin-top: 20px; overflow: hidden; }
     .panel-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 18px 20px; border-bottom: 1px solid var(--border); }
     .panel-heading h2, .panel-heading h3 { margin: 0; font-size: 16px; }
+    .pipeline-grid { padding: 16px 20px; }
+    .pipeline-error { margin: 0; padding: 12px 20px 16px; border-top: 1px solid var(--border); color: var(--danger); font-size: 12px; overflow-wrap: anywhere; }
     .table-wrap { overflow-x: auto; }
     table { width: 100%; border-collapse: collapse; text-align: left; }
     th, td { padding: 14px 16px; border-bottom: 1px solid var(--border); font-size: 14px; vertical-align: top; }
@@ -189,6 +191,16 @@ export const DASHBOARD_HTML = `<!doctype html>
         <div class="metric-card"><div class="metric-label">Stored content</div><div class="metric-value" id="storage">—</div><div class="hint">Text and metadata bytes</div></div>
         <div class="metric-card"><div class="metric-label">Projects</div><div class="metric-value" id="projects">—</div><div class="hint">Isolated memory scopes</div></div>
       </div>
+      <section class="panel" aria-labelledby="pipeline-title">
+        <div class="panel-heading"><h2 id="pipeline-title">Pipeline health</h2><span class="hint" id="pipeline-summary">Checking background queues…</span></div>
+        <div class="metric-grid pipeline-grid" aria-label="Pipeline metrics">
+          <div class="metric-card"><div class="metric-label">LLM breaker</div><div class="metric-value" id="breaker-state">—</div><div class="hint" id="breaker-detail">No recent failures</div></div>
+          <div class="metric-card"><div class="metric-label">Extraction queue</div><div class="metric-value" id="extraction-backlog">—</div><div class="hint" id="extraction-detail">—</div></div>
+          <div class="metric-card"><div class="metric-label">Vector sync</div><div class="metric-value" id="vector-backlog">—</div><div class="hint" id="vector-detail">—</div></div>
+          <div class="metric-card"><div class="metric-label">Deletion queue</div><div class="metric-value" id="deletion-backlog">—</div><div class="hint">Pending or failed deletions</div></div>
+        </div>
+        <p class="pipeline-error" id="pipeline-last-error" hidden></p>
+      </section>
       <section class="panel" aria-labelledby="project-title">
         <div class="panel-heading"><h2 id="project-title">Project usage</h2><span class="hint">Select a project to inspect its claims.</span></div>
         <div class="table-wrap"><table class="project-table"><thead><tr><th>Project</th><th>Claims</th><th>Segments</th><th>Storage</th><th>Last update</th><th>Action</th></tr></thead><tbody id="project-rows"></tbody></table></div>
@@ -354,6 +366,60 @@ export const DASHBOARD_HTML = `<!doctype html>
       }
       setText("claims-scope", filters().project_id || "All projects");
     }
+    function renderPipelineHealth(pipeline) {
+      const errorLine = document.getElementById("pipeline-last-error");
+      if (!pipeline) {
+        setText("pipeline-summary", "Pipeline metrics unavailable");
+        setText("breaker-state", "—");
+        setText("breaker-detail", "—");
+        setText("extraction-backlog", "—");
+        setText("extraction-detail", "—");
+        setText("vector-backlog", "—");
+        setText("vector-detail", "—");
+        setText("deletion-backlog", "—");
+        errorLine.textContent = "";
+        errorLine.hidden = true;
+        return;
+      }
+      const breaker = pipeline.llm_breaker;
+      const jobs = pipeline.extraction_jobs;
+      const vectors = pipeline.vector_jobs;
+      const deletions = pipeline.deletion_jobs;
+      const activeBacklog = jobs.pending + jobs.processing + jobs.failed;
+      const vectorBacklog = vectors.claim_pending_or_failed + vectors.segment_pending_or_failed;
+      const hasIssues = breaker.is_open || jobs.failed > 0 || jobs.dead > 0 || vectorBacklog > 0 || deletions.pending_or_failed > 0;
+      setText("pipeline-summary", breaker.is_open ? "Degraded: LLM breaker open" : hasIssues ? "Attention needed" : "Healthy");
+      setText("breaker-state", breaker.is_open ? "Open" : "Closed");
+      setText(
+        "breaker-detail",
+        breaker.is_open
+          ? "Open until " + formatDate(breaker.open_until_at)
+          : breaker.consecutive_failures > 0
+            ? formatNumber.format(breaker.consecutive_failures) + " recent failures (" + (breaker.last_error || "unknown") + ")"
+            : "No recent failures"
+      );
+      setText("extraction-backlog", formatNumber.format(activeBacklog));
+      setText(
+        "extraction-detail",
+        formatNumber.format(jobs.dead) + " dead · " + formatNumber.format(jobs.failed) + " failed · " + formatNumber.format(jobs.completed) + " completed"
+      );
+      setText("vector-backlog", formatNumber.format(vectorBacklog));
+      setText(
+        "vector-detail",
+        formatNumber.format(vectors.claim_pending_or_failed) + " claims · " + formatNumber.format(vectors.segment_pending_or_failed) + " segments"
+      );
+      setText("deletion-backlog", formatNumber.format(deletions.pending_or_failed));
+      if (jobs.latest_failure_error) {
+        errorLine.textContent = "Latest extraction failure (" + formatDate(jobs.latest_failure_at) + "): " + jobs.latest_failure_error;
+        errorLine.hidden = false;
+      } else if (breaker.last_error) {
+        errorLine.textContent = "Latest breaker error (" + formatDate(breaker.updated_at) + "): " + breaker.last_error;
+        errorLine.hidden = false;
+      } else {
+        errorLine.textContent = "";
+        errorLine.hidden = true;
+      }
+    }
     async function loadOverview() {
       const panel = document.getElementById("overview-view");
       panel.setAttribute("aria-busy", "true");
@@ -369,6 +435,7 @@ export const DASHBOARD_HTML = `<!doctype html>
         setText("storage", formatBytes(summary.storage_bytes));
         setText("projects", formatNumber.format(summary.projects_total));
         setText("updated", "Last memory update: " + formatDate(summary.newest_update_at));
+        renderPipelineHealth(data.pipeline);
         const rows = document.getElementById("project-rows");
         rows.replaceChildren();
         if (!data.projects.length) {
