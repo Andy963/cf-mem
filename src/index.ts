@@ -7,20 +7,12 @@ import { corsHeaders, isAuthorized, jsonResponse, textResponse, unauthorizedResp
 import type { Env } from "./env";
 import { runRetentionSweep } from "./memory/retention";
 import { flushReadyEvidenceGroups, processProfileJobs } from "./memory/profile";
+import { profileJobsPerTick } from "./memory/profile/shared";
 import { runNudgeExtractionScan } from "./memory/nudge";
 import { runClaimVectorReconciliation } from "./memory/claim-reconciliation";
 import { runSegmentVectorReconciliation } from "./memory/segment-reconciliation";
-import { readPositiveIntEnv } from "./utils";
 
-// Each job runs up to three sequential extractor calls with a 60s timeout each,
-// so two jobs by default stays safely within the waitUntil budget while allowing
-// operators to raise throughput up to MAX_PROFILE_JOBS_PER_TICK during recovery.
-const DEFAULT_PROFILE_JOBS_PER_TICK = 2;
-const MAX_PROFILE_JOBS_PER_TICK = 10;
-
-export function profileJobsPerTick(env: Pick<Env, "PROFILE_JOBS_PER_TICK">): number {
-  return Math.min(readPositiveIntEnv(env.PROFILE_JOBS_PER_TICK, DEFAULT_PROFILE_JOBS_PER_TICK), MAX_PROFILE_JOBS_PER_TICK);
-}
+export { profileJobsPerTick };
 
 async function validateRequestProjectId(request: Request, projectId: string): Promise<void> {
   if (request.method.toUpperCase() === "GET") return;

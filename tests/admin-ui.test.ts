@@ -64,9 +64,10 @@ describe("Admin dashboard information architecture", () => {
     expect(DASHBOARD_HTML).toContain("Retract this claim? It will stop being used for retrieval.");
   });
 
-  it("keeps the mobile detail drawer scrollable", () => {
+  it("keeps the mobile detail drawer and inline action panel scrollable", () => {
     expect(DASHBOARD_HTML).toContain("dialog:not([open]) { display: none; }");
     expect(DASHBOARD_HTML).toContain("dialog[open] { display: flex; flex-direction: column; }");
+    expect(DASHBOARD_HTML).toContain(".claim-action-panel { flex: 0 1 auto; min-height: 0; max-height: 65dvh; overflow-y: auto;");
     expect(DASHBOARD_HTML).toContain("#claim-detail { flex: 1 1 auto; min-height: 0;");
     expect(DASHBOARD_HTML).toContain("overflow-y: auto; padding: 18px;");
   });
@@ -91,8 +92,10 @@ describe("Admin dashboard information architecture", () => {
     expect(DASHBOARD_HTML).toContain('id="run-test"');
   });
 
-  it("emits syntactically valid inline JavaScript", () => {
-    expect(() => new Function(inlineScript())).not.toThrow();
+  it("emits syntactically valid inline JavaScript without blocking browser dialogs", () => {
+    const script = inlineScript();
+    expect(() => new Function(script)).not.toThrow();
+    expect(script).not.toMatch(/(?:(?<![\w.])|\b(?:window|globalThis)\.)(prompt|confirm|alert)\s*\(/);
   });
 
   const chromePath = process.env.CHROME_BIN || ["/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser"].find(existsSync);
@@ -138,6 +141,8 @@ const sampleClaim = {
   category: "domain_fact",
   type: "decision",
   scope_kind: "project",
+  applicability: "workspace",
+  workspace_id: "repo-cf-mem",
   sources: "codex,github",
   status: "active",
   confidence: 0.95,
@@ -153,16 +158,31 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-async function createDashboard(): Promise<{
+async function createDashboard(options?: { url?: string; overviewOverride?: Record<string, unknown>; promptTestResult?: Record<string, unknown> }): Promise<{
   window: Window;
   fetchMock: ReturnType<typeof vi.fn>;
   promptMock: ReturnType<typeof vi.fn>;
   confirmMock: ReturnType<typeof vi.fn>;
+  alertMock: ReturnType<typeof vi.fn>;
 }> {
-  const window = new Window({ url: "https://cf-mem.test/admin" });
+  const window = new Window({ url: options?.url ?? "https://cf-mem.test/admin" });
   dashboardWindows.push(window);
   const promptMock = vi.fn().mockReturnValue(null);
   const confirmMock = vi.fn().mockReturnValue(true);
+  const alertMock = vi.fn();
+  const detailPayload = (overrides: Record<string, unknown> = {}) => ({
+    ok: true,
+    claim: {
+      ...sampleClaim,
+      scope_id: "cf-mem",
+      value_json: JSON.stringify({ validated: true }),
+      provenance: "user_confirmed",
+      ...overrides
+    },
+    evidence: [{ segment_id: "seg-1", relation: "supports", deletion_state: "active", text: "Evidence" }],
+    tags: ["admin", "ui"],
+    audit: [{ action: "edit", actor_email: "admin@example.com", reason: "Reviewed", created_at: 1787548800000 }]
+  });
   const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
     const url = String(input);
     const json = (value: unknown) => new Response(JSON.stringify(value), {
@@ -170,19 +190,25 @@ async function createDashboard(): Promise<{
       headers: { "Content-Type": "application/json" }
     });
     if (url === "/admin/api/claims/claim-1" && init?.method === "DELETE") return json({ ok: true, deleted: true });
+    if (url === "/admin/api/claims/claim-1/retract" && init?.method === "POST") {
+      return json(detailPayload({ status: "retracted" }));
+    }
+    if (url === "/admin/api/claims/claim-1/tags" && init?.method === "POST") {
+      const body = JSON.parse(String(init.body || "{}")) as { tag?: string };
+      return json({ ...detailPayload(), tags: ["admin", "ui", ...(body.tag ? [body.tag] : [])] });
+    }
+    if (url.startsWith("/admin/api/claims/claim-1/tags/") && init?.method === "DELETE") {
+      return json({ ...detailPayload(), tags: ["ui"] });
+    }
+    if (url === "/admin/api/claims/claim-1" && init?.method === "PUT") {
+      const body = JSON.parse(String(init.body || "{}")) as { canonical_text?: string; value?: unknown };
+      return json(detailPayload({
+        canonical_text: body.canonical_text ?? sampleClaim.canonical_text,
+        value_json: JSON.stringify(body.value ?? { validated: true })
+      }));
+    }
     if (url === "/admin/api/claims/claim-1") {
-      return json({
-        claim: {
-          ...sampleClaim,
-          scope_id: "cf-mem",
-          value_json: JSON.stringify({ validated: true }),
-          provenance: "user_confirmed",
-          applicability: "semantic"
-        },
-        evidence: [{ segment_id: "seg-1", relation: "supports", deletion_state: "active", text: "Evidence" }],
-        tags: ["admin", "ui"],
-        audit: [{ action: "edit", actor_email: "admin@example.com", reason: "Reviewed", created_at: 1787548800000 }]
-      });
+      return json(detailPayload());
     }
     if (url.startsWith("/admin/api/overview")) {
       return json({
@@ -201,10 +227,43 @@ async function createDashboard(): Promise<{
           segments_total: 1,
           storage_bytes: 1024,
           newest_update_at: 1787635200000
-        }]
+        }],
+        runtime: {
+          extractor_configured: true,
+          extractor_model: "gpt-6-luna",
+          extractor_api_base: "https://llm.example.test/v1",
+          extractor_protocol: "chat_completions",
+          embedding_model: "@cf/baai/bge-m3",
+          rerank_model: "@cf/baai/bge-reranker-base",
+          rerank_default_enabled: false,
+          profile_jobs_per_tick: 2,
+          raw_memory_retention_days: 90
+        },
+        ...(options?.overviewOverride ?? {})
       });
     }
     if (url.startsWith("/admin/api/claims?")) return json({ page: 1, page_size: 25, total: 1, claims: [sampleClaim] });
+    if (url === "/admin/api/prompts/test" && init?.method === "POST") {
+      return json(options?.promptTestResult ?? {
+        ok: true,
+        candidates: [{
+          operation: "create",
+          category: "rule",
+          type: "instruction",
+          candidate_kind: "instruction",
+          explicit: true,
+          applicability: "workspace",
+          scope_id: "cf-mem",
+          subject: "Branch workflow",
+          memory_key: "git.branch.dev",
+          canonical_text: "Always develop on dev branch.",
+          confidence: 0.92
+        }],
+        verdicts: [{ candidate_index: 0, verdict: "accept", reason: "Explicit rule" }],
+        rawExtractor: '{"claims":[]}',
+        rawVerifier: '{"verdicts":[]}'
+      });
+    }
     if (url.startsWith("/admin/api/prompts")) {
       return json({
         extractor_instructions: "Extract",
@@ -220,7 +279,7 @@ async function createDashboard(): Promise<{
     fetch: fetchMock,
     prompt: promptMock,
     confirm: confirmMock,
-    alert: vi.fn()
+    alert: alertMock
   });
   const html = DASHBOARD_HTML.replace(/<script>[\s\S]*<\/script>/, "");
   window.document.open();
@@ -228,7 +287,7 @@ async function createDashboard(): Promise<{
   window.document.close();
   window.eval(inlineScript());
   await new Promise((resolve) => setTimeout(resolve, 10));
-  return { window, fetchMock, promptMock, confirmMock };
+  return { window, fetchMock, promptMock, confirmMock, alertMock };
 }
 
 describe("Admin dashboard interactions", () => {
@@ -260,25 +319,60 @@ describe("Admin dashboard interactions", () => {
     expect(window.document.querySelector<HTMLElement>("#overview-view")?.hidden).toBe(true);
   });
 
-  it("uses row claim data for desktop and mobile actions", async () => {
-    const { window, promptMock } = await createDashboard();
+  it("routes desktop and mobile edit actions through the inline validated claim editor", async () => {
+    const { window, fetchMock, promptMock } = await createDashboard();
     const desktopEdit = window.document.querySelector<HTMLButtonElement>("#claim-rows .edit-claim");
     const mobileEdit = window.document.querySelector<HTMLButtonElement>("#claim-cards .edit-claim");
 
     expect(desktopEdit?.getAttribute("aria-label")).toBe("Edit claim Dashboard validation");
     expect(mobileEdit?.getAttribute("aria-label")).toBe("Edit claim Dashboard validation");
-    desktopEdit?.click();
-    mobileEdit?.click();
+    expect(window.document.querySelector("#claim-rows .project-pill")?.textContent).toBe("cf-mem");
+    expect(window.document.querySelector("#claim-rows")?.textContent).toContain("workspace: repo-cf-mem");
+    expect(window.document.querySelector("#claim-rows")?.textContent).toContain("Workspace");
 
-    expect(promptMock).toHaveBeenNthCalledWith(1, "Claim text:", sampleClaim.canonical_text);
-    expect(promptMock).toHaveBeenNthCalledWith(2, "Claim text:", sampleClaim.canonical_text);
+    desktopEdit?.click();
+    await vi.waitFor(() => {
+      expect(window.document.querySelector("#claim-edit-form")).not.toBeNull();
+    });
+
+    const valueInput = window.document.querySelector<HTMLTextAreaElement>("#edit-value-json");
+    const textInput = window.document.querySelector<HTMLTextAreaElement>("#edit-canonical-text");
+    const reasonInput = window.document.querySelector<HTMLInputElement>("#edit-reason");
+    expect(textInput?.value).toBe(sampleClaim.canonical_text);
+
+    // Invalid JSON is rejected inline without issuing a PUT request.
+    valueInput!.value = "{bad json";
+    window.document.querySelector<HTMLFormElement>("#claim-edit-form")?.dispatchEvent(new window.Event("submit", { cancelable: true, bubbles: true }));
+    expect(window.document.querySelector("#edit-form-error")?.hidden).toBe(false);
+    expect(fetchMock.mock.calls.some(([, options]) => options?.method === "PUT")).toBe(false);
+
+    // Valid JSON submits cleanly without native browser prompts.
+    textInput!.value = "Updated claim text";
+    valueInput!.value = '{"validated": false}';
+    reasonInput!.value = "Clarified wording";
+    window.document.querySelector<HTMLFormElement>("#claim-edit-form")?.dispatchEvent(new window.Event("submit", { cancelable: true, bubbles: true }));
+    await vi.waitFor(() => {
+      expect(fetchMock.mock.calls.some(([url, options]) => String(url) === "/admin/api/claims/claim-1" && options?.method === "PUT")).toBe(true);
+    });
+    expect(promptMock).not.toHaveBeenCalled();
+
+    window.document.querySelector<HTMLButtonElement>("#close-dialog")?.click();
+    await vi.waitFor(() => {
+      expect(window.document.querySelector<HTMLButtonElement>("#claim-cards .edit-claim")).not.toBeNull();
+    });
+    window.document.querySelector<HTMLButtonElement>("#claim-cards .edit-claim")?.click();
+    await vi.waitFor(() => {
+      expect(window.document.querySelector("#claim-edit-form")).not.toBeNull();
+    });
   });
 
-  it("opens grouped claim details and routes destructive actions", async () => {
+  it("opens grouped claim details, confirms deletion inline, and never reloads a deleted claim", async () => {
     const { window, fetchMock, confirmMock } = await createDashboard();
     const openButton = window.document.querySelector<HTMLButtonElement>("#claim-rows .open-claim");
     openButton?.click();
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await vi.waitFor(() => {
+      expect(window.document.querySelectorAll(".detail-section h3").length).toBe(4);
+    });
 
     expect(window.document.querySelector<HTMLDialogElement>("#claim-dialog")?.open).toBe(true);
     expect([...window.document.querySelectorAll(".detail-section h3")].map((heading) => heading.textContent)).toEqual([
@@ -288,11 +382,229 @@ describe("Admin dashboard interactions", () => {
       "Activity"
     ]);
     window.document.querySelector<HTMLButtonElement>("#close-dialog")?.click();
+    expect(window.document.querySelector<HTMLDialogElement>("#claim-dialog")?.open).toBe(false);
+
     window.document.querySelector<HTMLButtonElement>("#claim-rows .delete-claim")?.click();
+    await vi.waitFor(() => {
+      expect(window.document.querySelector("#claim-delete-form")).not.toBeNull();
+    });
+    const detailFetchesBeforeDelete = fetchMock.mock.calls.filter(([url, options]) => String(url) === "/admin/api/claims/claim-1" && !options?.method).length;
+
+    window.document.querySelector<HTMLFormElement>("#claim-delete-form")?.dispatchEvent(new window.Event("submit", { cancelable: true, bubbles: true }));
+    await vi.waitFor(() => {
+      expect(fetchMock.mock.calls.some(([url, options]) => String(url) === "/admin/api/claims/claim-1" && options?.method === "DELETE")).toBe(true);
+    });
     await new Promise((resolve) => setTimeout(resolve, 10));
 
-    expect(confirmMock).toHaveBeenCalled();
-    expect(fetchMock.mock.calls.some(([url, options]) => String(url).includes("/admin/api/claims/claim-1") && options?.method === "DELETE")).toBe(true);
+    expect(confirmMock).not.toHaveBeenCalled();
+    expect(window.document.querySelector<HTMLDialogElement>("#claim-dialog")?.open).toBe(false);
+    const detailFetchesAfterDelete = fetchMock.mock.calls.filter(([url, options]) => String(url) === "/admin/api/claims/claim-1" && !options?.method).length;
+    expect(detailFetchesAfterDelete).toBe(detailFetchesBeforeDelete);
+  });
+
+  it("auto-applies select filters, supports removable filter chips, and syncs URL state", async () => {
+    const { window, fetchMock } = await createDashboard({
+      url: "https://cf-mem.test/admin?view=claims&project_id=cf-mem&status=active&page=2"
+    });
+    expect(window.document.querySelector<HTMLElement>("#claims-view")?.hidden).toBe(false);
+    expect(window.document.querySelector<HTMLSelectElement>("#claim-project")?.value).toBe("cf-mem");
+    expect(window.document.querySelector<HTMLSelectElement>("#claim-status")?.value).toBe("active");
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes("page=2") && String(url).includes("project_id=cf-mem") && String(url).includes("status=active"))).toBe(true);
+
+    const categorySelect = window.document.querySelector<HTMLSelectElement>("#claim-category")!;
+    categorySelect.value = "rule";
+    categorySelect.dispatchEvent(new window.Event("change", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    expect(window.location.search).toContain("category=rule");
+    const removeCategoryChip = window.document.querySelector<HTMLButtonElement>('.remove-filter[data-filter-key="category"]');
+    expect(removeCategoryChip).not.toBeNull();
+    removeCategoryChip?.click();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(categorySelect.value).toBe("");
+    expect(window.location.search).not.toContain("category=");
+
+    window.document.querySelector<HTMLButtonElement>("#clear-filters")?.click();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(window.document.querySelector<HTMLSelectElement>("#claim-project")?.value).toBe("");
+    expect(window.document.querySelector<HTMLSelectElement>("#claim-status")?.value).toBe("");
+  });
+
+  it("renders runtime config, flags consecutive breaker failures as Attention needed, and shows rich prompt test metadata", async () => {
+    const { window, alertMock, confirmMock } = await createDashboard({
+      overviewOverride: {
+        pipeline: {
+          llm_breaker: {
+            consecutive_failures: 2,
+            open_until_at: null,
+            is_open: false,
+            last_error: "extractor_http_502",
+            updated_at: 1787635200000
+          },
+          extraction_jobs: {
+            pending: 0,
+            processing: 0,
+            failed: 0,
+            dead: 0,
+            completed: 10,
+            latest_failure_error: null,
+            latest_failure_at: null
+          },
+          vector_jobs: { claim_pending_or_failed: 0, segment_pending_or_failed: 0 },
+          deletion_jobs: { pending_or_failed: 0 }
+        }
+      }
+    });
+
+    expect(window.document.getElementById("pipeline-summary")?.textContent).toBe("Attention needed");
+    expect(window.document.getElementById("pipeline-summary")?.className).toContain("warning");
+    expect(window.document.getElementById("runtime-status")?.textContent).toBe("Extractor configured");
+    expect(window.document.getElementById("runtime-grid")?.textContent).toContain("gpt-6-luna");
+    expect(window.document.getElementById("runtime-grid")?.textContent).toContain("https://llm.example.test/v1");
+
+    const extractorInput = window.document.querySelector<HTMLTextAreaElement>("#extractor-prompt")!;
+    extractorInput.value = "Updated extractor instructions";
+    extractorInput.dispatchEvent(new window.Event("input", { bubbles: true }));
+    expect(window.document.getElementById("prompt-status")?.textContent).toContain("Unsaved changes");
+    expect(window.document.getElementById("extractor-count")?.textContent).toContain("30 / 20,000");
+
+    window.document.querySelector<HTMLButtonElement>("#reset-prompts")?.click();
+    expect(window.document.getElementById("reset-prompts-confirm")?.hidden).toBe(false);
+    window.document.querySelector<HTMLButtonElement>("#confirm-reset-prompts")?.click();
+    expect(extractorInput.value).toBe("Extract");
+    expect(confirmMock).not.toHaveBeenCalled();
+
+    window.document.querySelector<HTMLTextAreaElement>("#test-evidence")!.value = "Always develop on dev branch.";
+    window.document.querySelector<HTMLButtonElement>("#run-test")?.click();
+    await vi.waitFor(() => {
+      expect(window.document.querySelector(".test-candidate")).not.toBeNull();
+    });
+    const candidateText = window.document.querySelector(".test-candidate")?.textContent ?? "";
+    expect(candidateText).toContain("Create");
+    expect(candidateText).toContain("Rule");
+    expect(candidateText).toContain("Workspace");
+    expect(candidateText).toContain("Scope: cf-mem");
+    expect(candidateText).toContain("Confidence 92%");
+    expect(alertMock).not.toHaveBeenCalled();
+  });
+
+  it("supports inline tag add/remove and retract drawers inside the claim dialog", async () => {
+    const { window, fetchMock } = await createDashboard();
+    window.document.querySelector<HTMLButtonElement>("#claim-rows .open-claim")?.click();
+    await vi.waitFor(() => {
+      expect(window.document.querySelectorAll(".detail-section h3").length).toBe(4);
+    });
+
+    // Add tag validates invalid tag inline and submits valid tag.
+    window.document.querySelector<HTMLButtonElement>("#add-tag")?.click();
+    const tagInput = window.document.querySelector<HTMLInputElement>("#add-tag-input")!;
+    tagInput.value = "INVALID TAG!";
+    window.document.querySelector<HTMLFormElement>("#claim-tag-form")?.dispatchEvent(new window.Event("submit", { cancelable: true, bubbles: true }));
+    expect(window.document.querySelector("#tag-form-error")?.hidden).toBe(false);
+    expect(fetchMock.mock.calls.some(([url]) => String(url) === "/admin/api/claims/claim-1/tags")).toBe(false);
+
+    tagInput.value = "backend_rule";
+    window.document.querySelector<HTMLFormElement>("#claim-tag-form")?.dispatchEvent(new window.Event("submit", { cancelable: true, bubbles: true }));
+    await vi.waitFor(() => {
+      expect(fetchMock.mock.calls.some(([url, options]) => String(url) === "/admin/api/claims/claim-1/tags" && options?.method === "POST")).toBe(true);
+    });
+
+    // Remove tag opens inline confirm drawer and sends DELETE.
+    await vi.waitFor(() => {
+      expect(window.document.querySelector<HTMLButtonElement>('.remove-tag[data-tag="admin"]')).not.toBeNull();
+    });
+    window.document.querySelector<HTMLButtonElement>('.remove-tag[data-tag="admin"]')?.click();
+    expect(window.document.querySelector("#claim-remove-tag-form")).not.toBeNull();
+    window.document.querySelector<HTMLFormElement>("#claim-remove-tag-form")?.dispatchEvent(new window.Event("submit", { cancelable: true, bubbles: true }));
+    await vi.waitFor(() => {
+      expect(fetchMock.mock.calls.some(([url, options]) => String(url) === "/admin/api/claims/claim-1/tags/admin" && options?.method === "DELETE")).toBe(true);
+    });
+
+    // Retract opens inline confirm drawer, submits POST, and disables Retract button.
+    window.document.querySelector<HTMLButtonElement>("#retract-claim")?.click();
+    expect(window.document.querySelector("#claim-retract-form")).not.toBeNull();
+    window.document.querySelector<HTMLFormElement>("#claim-retract-form")?.dispatchEvent(new window.Event("submit", { cancelable: true, bubbles: true }));
+    await vi.waitFor(() => {
+      expect(window.document.querySelector<HTMLButtonElement>("#retract-claim")?.disabled).toBe(true);
+    });
+  });
+
+  it("guards in-flight prompt saves, enforces the 20,000-char cap, and warns on unsaved beforeunload", async () => {
+    let resolveSave: ((response: Response) => void) | null = null;
+    const window = new Window({ url: "https://cf-mem.test/admin?view=prompts" });
+    dashboardWindows.push(window);
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      const json = (value: unknown) => new Response(JSON.stringify(value), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+      if (url === "/admin/api/prompts" && init?.method === "PUT") {
+        return await new Promise<Response>((resolve) => {
+          resolveSave = resolve;
+        });
+      }
+      if (url.startsWith("/admin/api/prompts")) {
+        return json({
+          extractor_instructions: "Extract",
+          verifier_instructions: "Verify",
+          is_custom: false,
+          default_extractor_instructions: "Extract",
+          default_verifier_instructions: "Verify"
+        });
+      }
+      if (url.startsWith("/admin/api/overview")) {
+        return json({
+          summary: { claims_total: 0, claims_active: 0, segments_total: 0, segments_pending_deletion: 0, storage_bytes: 0, projects_total: 0, newest_update_at: null },
+          projects: []
+        });
+      }
+      if (url.startsWith("/admin/api/claims?")) return json({ page: 1, page_size: 25, total: 0, claims: [] });
+      return json({ ok: true });
+    });
+    Object.assign(window, { fetch: fetchMock, prompt: vi.fn(), confirm: vi.fn(), alert: vi.fn() });
+    const html = DASHBOARD_HTML.replace(/<script>[\s\S]*<\/script>/, "");
+    window.document.open();
+    window.document.write(html);
+    window.document.close();
+    window.eval(inlineScript());
+    await vi.waitFor(() => {
+      expect(window.document.querySelector<HTMLTextAreaElement>("#extractor-prompt")?.value).toBe("Extract");
+    });
+
+    const extractorInput = window.document.querySelector<HTMLTextAreaElement>("#extractor-prompt")!;
+    const saveButton = window.document.querySelector<HTMLButtonElement>("#save-prompts")!;
+
+    // Over-limit prompt disables Save.
+    extractorInput.value = "a".repeat(20_001);
+    extractorInput.dispatchEvent(new window.Event("input", { bubbles: true }));
+    expect(saveButton.disabled).toBe(true);
+    expect(window.document.getElementById("prompt-status")?.textContent).toContain("20,000");
+
+    // Valid edit marks prompts dirty and triggers beforeunload preventDefault.
+    extractorInput.value = "Edited extractor";
+    extractorInput.dispatchEvent(new window.Event("input", { bubbles: true }));
+    expect(saveButton.disabled).toBe(false);
+    const unloadEvent = new window.Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(unloadEvent);
+    expect(unloadEvent.defaultPrevented).toBe(true);
+
+    // Clicking Save disables button while in-flight, even if user types newer text, and does not clobber newer text.
+    saveButton.click();
+    await vi.waitFor(() => {
+      expect(resolveSave).not.toBeNull();
+    });
+    expect(saveButton.disabled).toBe(true);
+    extractorInput.value = "Newer unsaved edit";
+    extractorInput.dispatchEvent(new window.Event("input", { bubbles: true }));
+    expect(saveButton.disabled).toBe(true);
+
+    resolveSave!(new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } }));
+    await vi.waitFor(() => {
+      expect(saveButton.disabled).toBe(false);
+    });
+    expect(extractorInput.value).toBe("Newer unsaved edit");
+    expect(window.document.getElementById("prompt-status")?.textContent).toContain("Unsaved changes");
   });
 
   it("renders pipeline health metrics and latest failure details in Overview", async () => {

@@ -141,11 +141,24 @@ describe("GET /admin/api/overview pipeline health", () => {
         ADMIN_ALLOWED_EMAIL: "admin@example.com",
         ADMIN_ACCESS_TEAM_DOMAIN: ACCESS_TEAM_DOMAIN,
         ADMIN_ACCESS_AUD: ACCESS_AUDIENCE,
+        EXTRACTOR_LLM_API_BASE: "https://user:secretpass@llm.example.test/v1/?api_key=leak-me",
+        EXTRACTOR_LLM_API_KEY: "super-secret-llm-key",
+        EXTRACTOR_LLM_MODEL: "gpt-6-luna",
+        PROFILE_EXTRACTOR_PROTOCOL: "responses",
+        PROFILE_JOBS_PER_TICK: "5",
+        RAW_MEMORY_RETENTION_DAYS: "60",
+        RERANK_DEFAULT_ENABLED: "true",
+        API_TOKEN: "super-secret-api-token",
       } as Env,
     );
 
     expect(response.status).toBe(200);
-    const body = await response.json() as {
+    const rawBody = await response.text();
+    expect(rawBody).not.toContain("super-secret-llm-key");
+    expect(rawBody).not.toContain("super-secret-api-token");
+    expect(rawBody).not.toContain("secretpass");
+    expect(rawBody).not.toContain("leak-me");
+    const body = JSON.parse(rawBody) as {
       ok: boolean;
       summary: {
         claims_total: number;
@@ -162,6 +175,17 @@ describe("GET /admin/api/overview pipeline health", () => {
         extraction_jobs: { pending: number; failed: number; dead: number; completed: number; latest_failure_error: string | null };
         vector_jobs: { claim_pending_or_failed: number; segment_pending_or_failed: number };
         deletion_jobs: { pending_or_failed: number };
+      };
+      runtime: {
+        extractor_configured: boolean;
+        extractor_model: string | null;
+        extractor_api_base: string | null;
+        extractor_protocol: string;
+        embedding_model: string;
+        rerank_model: string;
+        rerank_default_enabled: boolean;
+        profile_jobs_per_tick: number;
+        raw_memory_retention_days: number;
       };
     };
     expect(body.ok).toBe(true);
@@ -191,6 +215,17 @@ describe("GET /admin/api/overview pipeline health", () => {
       segment_pending_or_failed: 2,
     });
     expect(body.pipeline.deletion_jobs).toEqual({ pending_or_failed: 1 });
+    expect(body.runtime).toEqual({
+      extractor_configured: true,
+      extractor_model: "gpt-6-luna",
+      extractor_api_base: "https://llm.example.test/v1",
+      extractor_protocol: "responses",
+      embedding_model: "@cf/baai/bge-m3",
+      rerank_model: "@cf/baai/bge-reranker-base",
+      rerank_default_enabled: true,
+      profile_jobs_per_tick: 5,
+      raw_memory_retention_days: 60,
+    });
   });
 
   it("falls back to zeroed pipeline metrics when optional tables are not yet migrated", async () => {
@@ -236,5 +271,93 @@ describe("GET /admin/api/overview pipeline health", () => {
     const body = await response.json() as { pipeline: { llm_breaker: { is_open: boolean }; extraction_jobs: { dead: number } } };
     expect(body.pipeline.llm_breaker.is_open).toBe(false);
     expect(body.pipeline.extraction_jobs.dead).toBe(0);
+  });
+
+  it("rejects opaque-origin extractor URLs and invalid protocols without echoing secrets", async () => {
+    const db = {
+      prepare(sql: string) {
+        return {
+          async first() { return null; },
+          async all() {
+            if (sql.includes("FROM memory_claims") || sql.includes("FROM memory_segments")) return { results: [] };
+            return { results: [] };
+          },
+        };
+      },
+    } as unknown as D1Database;
+
+    const token = await createToken();
+    for (const [apiBase, protocol] of [
+      ["foo:user:opaque-secret@host", "chat_completions"],
+      ["bearer:sk-opaque-secret-123", "chat_completions"],
+      ["https://llm.example.test/v1", "invalid_protocol"],
+    ] as const) {
+      const response = await handleAdminRequest(
+        new Request("https://cf-mem.test/admin/api/overview", {
+          headers: {
+            "Cf-Access-Jwt-Assertion": token,
+            "Cf-Access-Authenticated-User-Email": "admin@example.com",
+          },
+        }),
+        {
+          DB: db,
+          ADMIN_ALLOWED_EMAIL: "admin@example.com",
+          ADMIN_ACCESS_TEAM_DOMAIN: ACCESS_TEAM_DOMAIN,
+          ADMIN_ACCESS_AUD: ACCESS_AUDIENCE,
+          EXTRACTOR_LLM_API_BASE: apiBase,
+          EXTRACTOR_LLM_API_KEY: "super-secret-key",
+          EXTRACTOR_LLM_MODEL: "gpt-6-luna",
+          PROFILE_EXTRACTOR_PROTOCOL: protocol,
+        } as Env,
+      );
+      expect(response.status).toBe(200);
+      const raw = await response.text();
+      expect(raw).not.toContain("opaque-secret");
+      expect(raw).not.toContain("sk-opaque-secret-123");
+      expect(raw).not.toContain("super-secret-key");
+      const parsed = JSON.parse(raw) as { runtime: { extractor_configured: boolean; extractor_api_base: string | null } };
+      expect(parsed.runtime.extractor_configured).toBe(false);
+      if (!apiBase.startsWith("https://")) {
+        expect(parsed.runtime.extractor_api_base).toBe("configured (invalid URL)");
+      }
+    }
+  });
+
+  it("returns 400 on malformed percent-encoded claim id or tag", async () => {
+    const token = await createToken();
+    const env = {
+      DB: {} as D1Database,
+      ADMIN_ALLOWED_EMAIL: "admin@example.com",
+      ADMIN_ACCESS_TEAM_DOMAIN: ACCESS_TEAM_DOMAIN,
+      ADMIN_ACCESS_AUD: ACCESS_AUDIENCE,
+    } as Env;
+
+    const getResponse = await handleAdminRequest(
+      new Request("https://cf-mem.test/admin/api/claims/%E0%A4%A", {
+        headers: {
+          "Cf-Access-Jwt-Assertion": token,
+          "Cf-Access-Authenticated-User-Email": "admin@example.com",
+        },
+      }),
+      env,
+    );
+    expect(getResponse.status).toBe(400);
+    expect(await getResponse.json()).toEqual({ error: { message: "Invalid claim id" } });
+
+    const deleteTagResponse = await handleAdminRequest(
+      new Request("https://cf-mem.test/admin/api/claims/claim-1/tags/%E0%A4%A", {
+        method: "DELETE",
+        headers: {
+          "Origin": "https://cf-mem.test",
+          "Content-Type": "application/json",
+          "Cf-Access-Jwt-Assertion": token,
+          "Cf-Access-Authenticated-User-Email": "admin@example.com",
+        },
+        body: "{}",
+      }),
+      env,
+    );
+    expect(deleteTagResponse.status).toBe(400);
+    expect(await deleteTagResponse.json()).toEqual({ error: { message: "Invalid tag" } });
   });
 });

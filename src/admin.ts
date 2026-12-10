@@ -1,18 +1,24 @@
 import type { Env } from "./env";
 import type { StoredClaimRow } from "./db/d1";
+import { getEmbeddingModel } from "./ai/embedding";
+import { tryResolveExtractorLlmConfig } from "./ai/llm";
+import { getRerankModel } from "./ai/rerank";
 import { jsonResponse, parseJson, textResponse } from "./api/http";
 import { CLAIM_CATEGORIES, type ClaimCategory } from "./memory/claims";
 import {
   DEFAULT_EXTRACTOR_INSTRUCTIONS,
   DEFAULT_VERIFIER_INSTRUCTIONS,
   loadPromptConfig,
+  profileJobsPerTick,
   savePromptConfig,
   runExtractionTest,
 } from "./memory/profile";
+import { rawMemoryRetentionDays } from "./memory/retention";
 import { DASHBOARD_HTML } from "./admin/ui";
 import { reconcileClaimVectorNow } from "./memory/claim-reconciliation";
 import { cleanupOrphanSegmentVectors } from "./memory/segment-reconciliation";
 import { adminAccessConfigured, verifyAdminAccess, type AdminIdentity } from "./admin-access";
+import { readBoolEnv } from "./utils";
 
 interface OverviewRow {
   claims_total: number;
@@ -77,6 +83,18 @@ export interface PipelineHealth {
   deletion_jobs: {
     pending_or_failed: number;
   };
+}
+
+export interface AdminRuntimeConfig {
+  extractor_configured: boolean;
+  extractor_model: string | null;
+  extractor_api_base: string | null;
+  extractor_protocol: string;
+  embedding_model: string;
+  rerank_model: string;
+  rerank_default_enabled: boolean;
+  profile_jobs_per_tick: number;
+  raw_memory_retention_days: number;
 }
 
 const CLAIM_STATUSES = ["active", "superseded", "retracted", "proposed"] as const;
@@ -419,13 +437,45 @@ interface SegmentProjectAggregateRow {
   newest_update_at: number | null;
 }
 
+function sanitizeApiBase(raw: string | undefined): { value: string | null; valid: boolean } {
+  const trimmed = raw?.trim();
+  if (!trimmed) return { value: null, valid: false };
+  try {
+    const parsed = new URL(trimmed);
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
+      return { value: "configured (invalid URL)", valid: false };
+    }
+    const pathname = parsed.pathname.replace(/\/+$/, "");
+    return { value: pathname ? `${parsed.origin}${pathname}` : parsed.origin, valid: true };
+  } catch {
+    return { value: "configured (invalid URL)", valid: false };
+  }
+}
+
+function getRuntimeConfig(env: Env): AdminRuntimeConfig {
+  const extractorModel = env.EXTRACTOR_LLM_MODEL?.trim() || null;
+  const apiBase = sanitizeApiBase(env.EXTRACTOR_LLM_API_BASE);
+  const extractorConfigured = Boolean(apiBase.valid && tryResolveExtractorLlmConfig(env));
+  return {
+    extractor_configured: extractorConfigured,
+    extractor_model: extractorModel,
+    extractor_api_base: apiBase.value,
+    extractor_protocol: env.PROFILE_EXTRACTOR_PROTOCOL?.trim() || "chat_completions",
+    embedding_model: getEmbeddingModel(env),
+    rerank_model: getRerankModel(env),
+    rerank_default_enabled: readBoolEnv(env.RERANK_DEFAULT_ENABLED, false),
+    profile_jobs_per_tick: profileJobsPerTick(env),
+    raw_memory_retention_days: rawMemoryRetentionDays(env),
+  };
+}
+
 function maxTimestamp(left: number | null, right: number | null): number | null {
   if (left === null) return right;
   if (right === null) return left;
   return Math.max(left, right);
 }
 
-async function getOverview(env: Env): Promise<{ summary: OverviewRow; projects: ProjectRow[]; pipeline: PipelineHealth }> {
+async function getOverview(env: Env): Promise<{ summary: OverviewRow; projects: ProjectRow[]; pipeline: PipelineHealth; runtime: AdminRuntimeConfig }> {
   const [claimGroups, segmentGroups, pipeline] = await Promise.all([
     env.DB.prepare(
       `SELECT
@@ -523,6 +573,7 @@ async function getOverview(env: Env): Promise<{ summary: OverviewRow; projects: 
     },
     projects,
     pipeline,
+    runtime: getRuntimeConfig(env),
   };
 }
 
@@ -686,7 +737,13 @@ export async function handleAdminRequest(request: Request, env: Env): Promise<Re
         }
         await mutateAdminTag(env, admin.email, claimId, tag, true, body);
       } else if (method === "DELETE" && detailMatch[2] === "tags" && detailMatch[3]) {
-        await mutateAdminTag(env, admin.email, claimId, decodeURIComponent(detailMatch[3]), false, body);
+        let tag: string;
+        try {
+          tag = decodeURIComponent(detailMatch[3]);
+        } catch {
+          throw new Error("Invalid tag");
+        }
+        await mutateAdminTag(env, admin.email, claimId, tag, false, body);
       } else return textResponse(env, "Method Not Allowed", { status: 405 });
       const detail = await getAdminClaimDetail(env, claimId);
       return detail ? jsonResponse(env, { ok: true, ...detail }) : jsonResponse(env, { error: { message: "Claim not found" } }, { status: 404 });
@@ -710,7 +767,12 @@ export async function handleAdminRequest(request: Request, env: Env): Promise<Re
     }
   }
   if (method === "GET" && url.pathname.startsWith("/admin/api/claims/")) {
-    const claimId = decodeURIComponent(url.pathname.slice("/admin/api/claims/".length));
+    let claimId: string;
+    try {
+      claimId = decodeURIComponent(url.pathname.slice("/admin/api/claims/".length));
+    } catch {
+      return jsonResponse(env, { error: { message: "Invalid claim id" } }, { status: 400 });
+    }
     if (!claimId || claimId.includes("/")) {
       return jsonResponse(env, { error: { message: "Invalid claim id" } }, { status: 400 });
     }
