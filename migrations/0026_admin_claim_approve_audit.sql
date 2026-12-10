@@ -29,3 +29,6 @@ CREATE INDEX IF NOT EXISTS idx_profile_extraction_jobs_status_updated
 
 CREATE INDEX IF NOT EXISTS idx_profile_extraction_jobs_project_updated
   ON profile_extraction_jobs (project_id, updated_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_profile_extraction_jobs_project_status_updated
+  ON profile_extraction_jobs (project_id, status, updated_at DESC, id DESC);

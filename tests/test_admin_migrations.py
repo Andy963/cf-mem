@@ -153,6 +153,22 @@ class AdminAuditMigrationTests(unittest.TestCase):
         )
         self.assertIn("idx_profile_extraction_jobs_project_updated", plan_project)
 
+        plan_project_status_count = " ".join(
+            row[3]
+            for row in connection.execute(
+                "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM profile_extraction_jobs WHERE project_id = 'project-1' AND status = 'dead'"
+            ).fetchall()
+        )
+        self.assertIn("idx_profile_extraction_jobs_project_status_updated", plan_project_status_count)
+
+        plan_project_status_list = " ".join(
+            row[3]
+            for row in connection.execute(
+                "EXPLAIN QUERY PLAN SELECT id FROM profile_extraction_jobs WHERE project_id = 'project-1' AND status = 'dead' AND updated_at >= 100 ORDER BY updated_at DESC, id DESC LIMIT 20"
+            ).fetchall()
+        )
+        self.assertIn("idx_profile_extraction_jobs_project_status_updated", plan_project_status_list)
+
 
 if __name__ == "__main__":
     unittest.main()

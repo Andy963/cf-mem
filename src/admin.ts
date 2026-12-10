@@ -375,7 +375,9 @@ async function approveAdminClaim(env: Env, actorEmail: string, claimId: string, 
     }
     throw error;
   }
-  if (results[0].meta.changes === 0) return;
+  if (Number(results[0]?.meta?.changes ?? 0) === 0) {
+    throw new AdminRequestError(409, "Claim was modified concurrently and could not be approved");
+  }
   await reconcileClaimVectorNow(env, claim.project_id, claim.id);
 }
 
@@ -1129,6 +1131,9 @@ export async function handleAdminRequest(request: Request, env: Env): Promise<Re
       const result = await cleanupOrphanSegmentVectors(env, input.ids, input.apply === true);
       return jsonResponse(env, { ok: true, ...result }, { headers: { "Cache-Control": "no-store" } });
     } catch (error) {
+      if (error instanceof AdminRequestError) {
+        return jsonResponse(env, { error: { message: error.message } }, { status: error.status });
+      }
       const message = error instanceof Error ? error.message : "Vector cleanup failed";
       return jsonResponse(env, { error: { message } }, { status: 400 });
     }
@@ -1182,6 +1187,9 @@ export async function handleAdminRequest(request: Request, env: Env): Promise<Re
       await savePromptConfig(env, extractor, verifier, admin.email);
       return jsonResponse(env, { ok: true });
     } catch (error) {
+      if (error instanceof AdminRequestError) {
+        return jsonResponse(env, { error: { message: error.message } }, { status: error.status });
+      }
       const message = error instanceof Error ? error.message : "Unable to save prompt configuration";
       return jsonResponse(env, { error: { message } }, { status: 400 });
     }
@@ -1198,6 +1206,9 @@ export async function handleAdminRequest(request: Request, env: Env): Promise<Re
       const result = await runExtractionTest(env, evidenceText, customExtractor, customVerifier);
       return jsonResponse(env, { ok: true, ...result }, { headers: { "Cache-Control": "no-store" } });
     } catch (error) {
+      if (error instanceof AdminRequestError) {
+        return jsonResponse(env, { error: { message: error.message } }, { status: error.status });
+      }
       const message = error instanceof Error ? error.message : "Extraction test failed";
       console.error(`[admin] extraction test failed: ${message}`);
       return jsonResponse(env, { error: { message } }, { status: 502 });

@@ -52,6 +52,7 @@ class OpsDatabase {
   missingJobsTable = false;
   failBreakerReset = false;
   injectApproveUniqueError = false;
+  simulateConcurrentClaimChange = false;
 
   constructor(options: { jobs?: JobRecord[]; claims?: ClaimRecord[] } = {}) {
     this.jobs = options.jobs ?? [];
@@ -208,6 +209,9 @@ class OpsDatabase {
   async batch(statements: Array<{ sql: string; values: unknown[] }>) {
     if (this.injectApproveUniqueError) {
       throw new Error("D1_ERROR: UNIQUE constraint failed: memory_claims.project_id");
+    }
+    if (this.simulateConcurrentClaimChange) {
+      return statements.map(() => ({ success: true, meta: { changes: 0 } }));
     }
     const guard = statements[0];
     const [nextToken, nextUpdatedAt, claimId, projectId, expectedToken] = guard.values;
@@ -558,5 +562,36 @@ describe("Admin Operations APIs", () => {
     raceDb.injectApproveUniqueError = true;
     const raceRes = await adminRequest(raceDb, "POST", "/admin/api/claims/claim_race/approve", { body: {} });
     expect(raceRes.status).toBe(409);
+
+    // Optimistic lock loss during approve returns 409 with zero audit or vector side effects.
+    const staleDb = new OpsDatabase({ claims: [makeClaim({ id: "claim_stale", status: "proposed" })] });
+    staleDb.simulateConcurrentClaimChange = true;
+    const staleUpsert = vi.fn(async () => undefined);
+    const staleRes = await adminRequest(staleDb, "POST", "/admin/api/claims/claim_stale/approve", {
+      body: { reason: "Concurrent race" },
+      envOverrides: {
+        AI: { run: aiRunMock } as unknown as Env["AI"],
+        CLAIMS_INDEX: { upsert: staleUpsert, query: vi.fn() },
+      },
+    });
+    expect(staleRes.status).toBe(409);
+    expect(staleDb.audits).toHaveLength(0);
+    expect(staleUpsert).not.toHaveBeenCalled();
+  });
+
+  it("enforces consistent 403 CSRF errors across pre-existing admin write routes", async () => {
+    const db = new OpsDatabase();
+    const cleanup = await adminRequest(db, "POST", "/admin/api/vector/orphans/cleanup", { body: { ids: [] }, origin: "https://evil.test" });
+    const promptsSave = await adminRequest(db, "PUT", "/admin/api/prompts", {
+      body: { extractor_instructions: "a", verifier_instructions: "b" },
+      origin: "https://evil.test",
+    });
+    const promptsTest = await adminRequest(db, "POST", "/admin/api/prompts/test", {
+      body: { evidence_text: "hello" },
+      origin: "https://evil.test",
+    });
+    expect(cleanup.status).toBe(403);
+    expect(promptsSave.status).toBe(403);
+    expect(promptsTest.status).toBe(403);
   });
 });

@@ -764,14 +764,33 @@ describe("Admin dashboard interactions", () => {
       expect(fetchMock.mock.calls.some(([url, opts]) => String(url) === "/admin/api/jobs/job_dead_1/retry" && opts?.method === "POST")).toBe(true);
     });
 
-    // Batch retry dead jobs via inline confirmation bar.
-    window.document.querySelector<HTMLInputElement>("#retry-dead-limit")!.value = "15";
-    window.document.querySelector<HTMLInputElement>("#retry-include-failed")!.checked = true;
+    // Batch retry confirmation invalidates when controls change and submits the confirmed snapshot.
+    const limitInput = window.document.querySelector<HTMLInputElement>("#retry-dead-limit")!;
+    const includeFailedInput = window.document.querySelector<HTMLInputElement>("#retry-include-failed")!;
+    const jobProjectSelect = window.document.querySelector<HTMLSelectElement>("#job-project")!;
+    limitInput.value = "10";
+    includeFailedInput.checked = false;
+    jobProjectSelect.value = "cf-mem";
+    window.document.querySelector<HTMLButtonElement>("#retry-dead-jobs")?.click();
+    expect(window.document.getElementById("retry-dead-confirm")?.hidden).toBe(false);
+
+    // Changing any control closes and clears the stale confirmation bar.
+    limitInput.value = "25";
+    limitInput.dispatchEvent(new window.Event("input", { bubbles: true }));
+    expect(window.document.getElementById("retry-dead-confirm")?.hidden).toBe(true);
+    window.document.querySelector<HTMLButtonElement>("#confirm-retry-dead")?.click();
+    expect(fetchMock.mock.calls.some(([url]) => String(url) === "/admin/api/jobs/retry-dead")).toBe(false);
+
+    // Re-open with confirmed values and verify the exact confirmed snapshot is submitted.
+    limitInput.value = "15";
+    includeFailedInput.checked = true;
     window.document.querySelector<HTMLButtonElement>("#retry-dead-jobs")?.click();
     expect(window.document.getElementById("retry-dead-confirm")?.hidden).toBe(false);
     window.document.querySelector<HTMLButtonElement>("#confirm-retry-dead")?.click();
     await vi.waitFor(() => {
-      expect(fetchMock.mock.calls.some(([url, opts]) => String(url) === "/admin/api/jobs/retry-dead" && opts?.method === "POST")).toBe(true);
+      const retryCall = fetchMock.mock.calls.find(([url, opts]) => String(url) === "/admin/api/jobs/retry-dead" && opts?.method === "POST");
+      expect(retryCall).toBeDefined();
+      expect(JSON.parse(String(retryCall?.[1]?.body))).toEqual({ limit: 15, project_id: "cf-mem", include_failed: true });
     });
 
     // Reset LLM breaker via inline confirmation bar.
@@ -796,6 +815,76 @@ describe("Admin dashboard interactions", () => {
       expect(window.document.querySelector<HTMLButtonElement>("#approve-claim")?.hidden).toBe(true);
     });
     expect(confirmMock).not.toHaveBeenCalled();
+  });
+
+  it("clamps Operations job pagination back to the last non-empty page when totals shrink", async () => {
+    const window = new Window({ url: "https://cf-mem.test/admin?view=operations" });
+    dashboardWindows.push(window);
+    let shrinkAfterPageTwo = false;
+    const sampleJob = {
+      id: "job_1",
+      project_id: "cf-mem",
+      source_app: "codex",
+      workspace_id: null,
+      status: "dead",
+      attempt_count: 8,
+      last_error: "err",
+      next_attempt_at: 1787635200000,
+      created_at: 1787635100000,
+      updated_at: 1787635200000,
+      evidence_count: 1
+    };
+    const fetchMock = vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      const json = (value: unknown) => new Response(JSON.stringify(value), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+      if (url.startsWith("/admin/api/jobs?")) {
+        const params = new URLSearchParams(url.split("?")[1] || "");
+        const page = Number(params.get("page") || "1");
+        if (page === 1 && !shrinkAfterPageTwo) {
+          return json({ ok: true, page: 1, page_size: 25, total: 26, jobs: [sampleJob] });
+        }
+        if (page === 2) {
+          shrinkAfterPageTwo = true;
+          return json({ ok: true, page: 2, page_size: 25, total: 25, jobs: [] });
+        }
+        return json({ ok: true, page: 1, page_size: 25, total: 25, jobs: [sampleJob] });
+      }
+      if (url.startsWith("/admin/api/overview")) {
+        return json({
+          summary: { claims_total: 0, claims_active: 0, segments_total: 0, segments_pending_deletion: 0, storage_bytes: 0, projects_total: 0, newest_update_at: null },
+          projects: []
+        });
+      }
+      if (url.startsWith("/admin/api/claims?")) return json({ page: 1, page_size: 25, total: 0, claims: [] });
+      if (url.startsWith("/admin/api/prompts")) {
+        return json({
+          extractor_instructions: "Extract",
+          verifier_instructions: "Verify",
+          is_custom: false,
+          default_extractor_instructions: "Extract",
+          default_verifier_instructions: "Verify"
+        });
+      }
+      return json({ ok: true });
+    });
+    Object.assign(window, { fetch: fetchMock, prompt: vi.fn(), confirm: vi.fn(), alert: vi.fn() });
+    const html = DASHBOARD_HTML.replace(/<script>[\s\S]*<\/script>/, "");
+    window.document.open();
+    window.document.write(html);
+    window.document.close();
+    window.eval(inlineScript());
+
+    await vi.waitFor(() => {
+      expect(window.document.getElementById("jobs-page-label")?.textContent).toBe("1–25 of 26");
+    });
+    window.document.querySelector<HTMLButtonElement>("#jobs-next-page")?.click();
+    await vi.waitFor(() => {
+      expect(window.document.getElementById("jobs-page-label")?.textContent).toBe("1–25 of 25");
+    });
+    expect(window.document.querySelectorAll("#job-rows tr").length).toBe(1);
   });
 
   it("renders pipeline health metrics and latest failure details in Overview", async () => {

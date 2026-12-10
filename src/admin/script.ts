@@ -1136,6 +1136,12 @@ export const DASHBOARD_SCRIPT = `
         jobState.total = Number(data.total ?? 0);
         jobState.pageSize = Number(data.page_size ?? 25);
         jobState.loaded = true;
+        const maxPage = Math.max(1, Math.ceil(jobState.total / Math.max(1, jobState.pageSize)));
+        if (jobs.length === 0 && jobState.total > 0 && jobState.page > maxPage) {
+          jobState.page = maxPage;
+          await loadJobs();
+          return;
+        }
         const rows = document.getElementById("job-rows");
         const cards = document.getElementById("job-cards");
         rows.replaceChildren();
@@ -1301,12 +1307,21 @@ export const DASHBOARD_SCRIPT = `
         loadClaims();
       }
     });
+    let pendingBatchRetry = null;
+    function clearPendingBatchRetry() {
+      pendingBatchRetry = null;
+      document.getElementById("retry-dead-confirm").hidden = true;
+    }
     for (const selectId of ["job-status", "job-project"]) {
       document.getElementById(selectId).addEventListener("change", () => {
+        if (selectId === "job-project") clearPendingBatchRetry();
         jobState.page = 1;
         loadJobs();
       });
     }
+    document.getElementById("retry-dead-limit").addEventListener("input", clearPendingBatchRetry);
+    document.getElementById("retry-dead-limit").addEventListener("change", clearPendingBatchRetry);
+    document.getElementById("retry-include-failed").addEventListener("change", clearPendingBatchRetry);
     document.getElementById("jobs-previous-page").addEventListener("click", () => {
       if (jobState.page > 1) {
         jobState.page -= 1;
@@ -1350,28 +1365,23 @@ export const DASHBOARD_SCRIPT = `
     document.getElementById("retry-dead-jobs").addEventListener("click", () => {
       const limit = Number(document.getElementById("retry-dead-limit").value);
       if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
+        clearPendingBatchRetry();
         showError("Retry limit must be an integer between 1 and 50.");
         return;
       }
       clearError();
       const includeFailed = document.getElementById("retry-include-failed").checked;
-      const projectId = document.getElementById("job-project").value;
+      const projectId = document.getElementById("job-project").value || null;
+      pendingBatchRetry = { limit, project_id: projectId, include_failed: includeFailed };
       const scopeLabel = projectId ? " in project " + projectId : " across all projects";
       const kindLabel = includeFailed ? "dead or failed" : "dead";
       setText("retry-dead-confirm-text", "Requeue up to " + limit + " " + kindLabel + " extraction jobs" + scopeLabel + "?");
       document.getElementById("retry-dead-confirm").hidden = false;
     });
-    document.getElementById("cancel-retry-dead").addEventListener("click", () => {
-      document.getElementById("retry-dead-confirm").hidden = true;
-    });
+    document.getElementById("cancel-retry-dead").addEventListener("click", clearPendingBatchRetry);
     document.getElementById("confirm-retry-dead").addEventListener("click", async () => {
-      const limit = Number(document.getElementById("retry-dead-limit").value);
-      if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
-        showError("Retry limit must be an integer between 1 and 50.");
-        return;
-      }
-      const includeFailed = document.getElementById("retry-include-failed").checked;
-      const projectId = document.getElementById("job-project").value || null;
+      const snapshot = pendingBatchRetry;
+      if (!snapshot) return;
       const button = document.getElementById("confirm-retry-dead");
       button.disabled = true;
       try {
@@ -1379,11 +1389,11 @@ export const DASHBOARD_SCRIPT = `
           method: "POST",
           credentials: "same-origin",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ limit, project_id: projectId, include_failed: includeFailed })
+          body: JSON.stringify(snapshot)
         });
         const data = await response.json();
         if (!response.ok) throw new Error(data.error?.message || "Batch retry failed.");
-        document.getElementById("retry-dead-confirm").hidden = true;
+        clearPendingBatchRetry();
         await refresh();
         showNotice("Queued " + formatNumber.format(data.retried ?? 0) + " extraction job(s) for retry.");
       } catch (cause) {
