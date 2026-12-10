@@ -1,7 +1,7 @@
 export const DASHBOARD_SCRIPT = `
     const formatNumber = new Intl.NumberFormat();
     const MAX_PROMPT_CHARS = 20000;
-    const VALID_VIEWS = ["overview", "claims", "prompts"];
+    const VALID_VIEWS = ["overview", "claims", "prompts", "operations"];
     const TAG_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
     const claimState = {
       view: "overview",
@@ -10,6 +10,13 @@ export const DASHBOARD_SCRIPT = `
       pageSize: 25,
       currentClaim: null,
       openSeq: 0
+    };
+    const jobState = {
+      page: 1,
+      total: 0,
+      pageSize: 25,
+      loaded: false,
+      loadSeq: 0
     };
     let noticeTimer = null;
     const enumLabels = {
@@ -41,12 +48,18 @@ export const DASHBOARD_SCRIPT = `
       reinforce: "Reinforce",
       supersede: "Supersede",
       edit: "Edit",
+      approve: "Approve",
       retract: "Retract",
       tag_add: "Tag added",
       tag_remove: "Tag removed",
       delete: "Delete",
       supports: "Supports",
       contradicts: "Contradicts",
+      pending: "Pending",
+      processing: "Processing",
+      completed: "Completed",
+      failed: "Failed",
+      dead: "Dead",
       pending_delete: "Pending deletion",
       deleted: "Deleted",
       accept: "Accept",
@@ -170,6 +183,7 @@ export const DASHBOARD_SCRIPT = `
       }
       for (const panel of document.querySelectorAll("[role=tabpanel]")) panel.hidden = panel.id !== claimState.view + "-view";
       if (!skipUrlSync) syncUrlState();
+      if (claimState.view === "operations" && !jobState.loaded) loadJobs();
       if (focusTab) document.querySelector('[role=tab][data-view="' + claimState.view + '"]').focus();
     }
     function renderActiveFilters() {
@@ -212,6 +226,34 @@ export const DASHBOARD_SCRIPT = `
     function clearAllFilters() {
       for (const key of ["q", "project_id", "category", "status", "type"]) clearFilterKey(key);
     }
+    function renderOpsBreaker(breaker) {
+      const status = document.getElementById("ops-breaker-status");
+      const detail = document.getElementById("ops-breaker-detail");
+      if (!breaker) {
+        status.textContent = "Unavailable";
+        status.className = "status-pill";
+        detail.textContent = "Breaker state unavailable.";
+        return;
+      }
+      if (breaker.is_open) {
+        status.textContent = "Open";
+        status.className = "status-pill degraded";
+        detail.textContent = "Open until " + formatDate(breaker.open_until_at)
+          + " · " + formatNumber.format(breaker.consecutive_failures) + " consecutive failures"
+          + (breaker.last_error ? " (" + breaker.last_error + ")" : "");
+      } else if (breaker.consecutive_failures > 0) {
+        status.textContent = "Closed (warning)";
+        status.className = "status-pill warning";
+        detail.textContent = formatNumber.format(breaker.consecutive_failures)
+          + " recent failures" + (breaker.last_error ? " (" + breaker.last_error + ")" : "");
+      } else {
+        status.textContent = "Closed";
+        status.className = "status-pill healthy";
+        detail.textContent = breaker.updated_at
+          ? "No recent failures · Last checked " + formatDate(breaker.updated_at)
+          : "No recent failures.";
+      }
+    }
     function renderPipelineHealth(pipeline) {
       const summaryBadge = document.getElementById("pipeline-summary");
       const errorLine = document.getElementById("pipeline-last-error");
@@ -227,9 +269,11 @@ export const DASHBOARD_SCRIPT = `
         setText("deletion-backlog", "—");
         errorLine.textContent = "";
         errorLine.hidden = true;
+        renderOpsBreaker(null);
         return;
       }
       const breaker = pipeline.llm_breaker;
+      renderOpsBreaker(breaker);
       const jobs = pipeline.extraction_jobs;
       const vectors = pipeline.vector_jobs;
       const deletions = pipeline.deletion_jobs;
@@ -358,14 +402,16 @@ export const DASHBOARD_SCRIPT = `
           row.append(actionCell);
           rows.append(row);
         }
-        const select = document.getElementById("claim-project");
-        const selected = select.value;
-        select.replaceChildren(createOption("All projects", ""));
-        for (const project of data.projects) select.add(createOption(project.project_id, project.project_id));
-        if (selected && ![...select.options].some((option) => option.value === selected)) {
-          select.add(createOption(selected, selected));
+        for (const selectId of ["claim-project", "job-project"]) {
+          const select = document.getElementById(selectId);
+          const selected = select.value;
+          select.replaceChildren(createOption("All projects", ""));
+          for (const project of data.projects) select.add(createOption(project.project_id, project.project_id));
+          if (selected && ![...select.options].some((option) => option.value === selected)) {
+            select.add(createOption(selected, selected));
+          }
+          select.value = selected;
         }
-        select.value = selected;
         renderActiveFilters();
       } catch (cause) {
         showError(cause instanceof Error ? cause.message : "The dashboard data could not be loaded.");
@@ -635,6 +681,7 @@ export const DASHBOARD_SCRIPT = `
     function resetClaimDialogState() {
       claimState.openSeq += 1;
       claimState.currentClaim = null;
+      document.getElementById("approve-claim").hidden = true;
       closeActionPanel();
     }
     function closeClaimDialog() {
@@ -653,6 +700,7 @@ export const DASHBOARD_SCRIPT = `
       const claim = data.claim;
       const detail = document.getElementById("claim-detail");
       claimState.currentClaim = claim;
+      document.getElementById("approve-claim").hidden = claim.status !== "proposed";
       document.getElementById("retract-claim").disabled = claim.status === "retracted";
       const structuredValue = formatPrettyJson(claim.value_json);
       const summary = createDetailSection("Summary", "detail-summary");
@@ -954,6 +1002,24 @@ export const DASHBOARD_SCRIPT = `
       panel.hidden = false;
       submit.focus();
     }
+    function openApproveDrawer() {
+      const claim = claimState.currentClaim;
+      if (!claim || claim.status !== "proposed") return;
+      openConfirmDrawer({
+        formId: "claim-approve-form",
+        title: "Approve proposed claim",
+        message: "Approve this proposed claim? It will become active for memory retrieval.",
+        submitLabel: "Confirm approve",
+        danger: false,
+        reasonPlaceholder: "Reason for approval (optional)",
+        onConfirm: async (reason) => {
+          const actionSeq = claimState.openSeq;
+          await adminMutation("/admin/api/claims/" + encodeURIComponent(claim.id) + "/approve", "POST", { reason });
+          if (claimState.openSeq === actionSeq) closeActionPanel();
+          showNotice("Claim approved.");
+        }
+      });
+    }
     function openRetractDrawer() {
       const claim = claimState.currentClaim;
       if (!claim || claim.status === "retracted") return;
@@ -1009,10 +1075,175 @@ export const DASHBOARD_SCRIPT = `
         }
       });
     }
+    function renderJobCard(job, cards) {
+      const card = document.createElement("article");
+      card.className = "job-card";
+      const head = document.createElement("div");
+      head.className = "claim-meta";
+      if (job.project_id) {
+        const pill = document.createElement("span");
+        pill.className = "project-pill";
+        pill.textContent = job.project_id;
+        head.append(pill);
+      }
+      head.append(createBadge(job.status));
+      const idLine = document.createElement("div");
+      idLine.className = "job-id";
+      idLine.textContent = job.id + " · " + job.source_app + (job.workspace_id ? " · workspace: " + job.workspace_id : "");
+      const meta = document.createElement("div");
+      meta.className = "hint";
+      meta.textContent = "Attempts: " + formatNumber.format(job.attempt_count)
+        + " · Evidence: " + formatNumber.format(job.evidence_count)
+        + " · Updated " + formatDate(job.updated_at);
+      card.append(head, idLine, meta);
+      if (job.last_error) {
+        const err = document.createElement("p");
+        err.className = "job-error";
+        err.textContent = job.last_error;
+        card.append(err);
+      }
+      if (job.status === "failed" || job.status === "dead") {
+        const footer = document.createElement("div");
+        footer.className = "claim-card-footer";
+        const retry = document.createElement("button");
+        retry.type = "button";
+        retry.className = "op-button retry-job";
+        retry.dataset.jobId = job.id;
+        retry.textContent = "Retry";
+        retry.setAttribute("aria-label", "Retry extraction job " + job.id);
+        footer.append(retry);
+        card.append(footer);
+      }
+      cards.append(card);
+    }
+    async function loadJobs() {
+      const seq = ++jobState.loadSeq;
+      const statusFilter = document.getElementById("job-status").value;
+      const projectFilter = document.getElementById("job-project").value;
+      setText("jobs-scope", projectFilter || "All projects");
+      const params = new URLSearchParams({ page: String(jobState.page) });
+      if (statusFilter) params.set("status", statusFilter);
+      if (projectFilter) params.set("project_id", projectFilter);
+      const view = document.getElementById("operations-view");
+      view.setAttribute("aria-busy", "true");
+      try {
+        const response = await fetch("/admin/api/jobs?" + params, { credentials: "same-origin", cache: "no-store" });
+        if (!response.ok) throw new Error("Extraction jobs could not be loaded.");
+        const data = await response.json();
+        if (seq !== jobState.loadSeq) return;
+        const jobs = Array.isArray(data.jobs) ? data.jobs : [];
+        jobState.page = Number(data.page ?? 1);
+        jobState.total = Number(data.total ?? 0);
+        jobState.pageSize = Number(data.page_size ?? 25);
+        jobState.loaded = true;
+        const rows = document.getElementById("job-rows");
+        const cards = document.getElementById("job-cards");
+        rows.replaceChildren();
+        cards.replaceChildren();
+        if (!jobs.length) {
+          const row = document.createElement("tr");
+          const cell = document.createElement("td");
+          cell.colSpan = 6;
+          cell.className = "empty-state";
+          cell.textContent = "No extraction jobs match these filters.";
+          row.append(cell);
+          rows.append(row);
+          const empty = document.createElement("p");
+          empty.className = "empty-state";
+          empty.textContent = "No extraction jobs match these filters.";
+          cards.append(empty);
+        }
+        for (const job of jobs) {
+          const row = document.createElement("tr");
+          const jobCell = document.createElement("td");
+          const idEl = document.createElement("div");
+          idEl.className = "job-id";
+          idEl.textContent = job.id;
+          const metaEl = document.createElement("div");
+          metaEl.className = "claim-meta";
+          if (job.project_id) {
+            const pill = document.createElement("span");
+            pill.className = "project-pill";
+            pill.textContent = job.project_id;
+            metaEl.append(pill);
+          }
+          const detailSpan = document.createElement("span");
+          detailSpan.textContent = job.source_app + (job.workspace_id ? " · workspace: " + job.workspace_id : "");
+          metaEl.append(detailSpan);
+          jobCell.append(idEl, metaEl);
+          const statusCell = document.createElement("td");
+          statusCell.append(createBadge(job.status));
+          const attemptsCell = createCell(formatNumber.format(job.attempt_count) + " (" + formatNumber.format(job.evidence_count) + " seg)");
+          const errorCell = document.createElement("td");
+          if (job.last_error) {
+            const err = document.createElement("div");
+            err.className = "job-error";
+            err.textContent = job.last_error;
+            errorCell.append(err);
+          } else {
+            const none = document.createElement("span");
+            none.className = "muted-value";
+            none.textContent = "—";
+            errorCell.append(none);
+          }
+          const updatedCell = createCell(formatDate(job.updated_at));
+          const actionCell = document.createElement("td");
+          if (job.status === "failed" || job.status === "dead") {
+            const retry = document.createElement("button");
+            retry.type = "button";
+            retry.className = "op-button retry-job";
+            retry.dataset.jobId = job.id;
+            retry.textContent = "Retry";
+            retry.setAttribute("aria-label", "Retry extraction job " + job.id);
+            actionCell.append(retry);
+          } else {
+            const none = document.createElement("span");
+            none.className = "muted-value";
+            none.textContent = "—";
+            actionCell.append(none);
+          }
+          row.append(jobCell, statusCell, attemptsCell, errorCell, updatedCell, actionCell);
+          rows.append(row);
+          renderJobCard(job, cards);
+        }
+        setText("jobs-count", formatNumber.format(jobState.total) + " matching jobs");
+        const first = jobState.total ? (jobState.page - 1) * jobState.pageSize + 1 : 0;
+        const last = Math.min(jobState.page * jobState.pageSize, jobState.total);
+        setText("jobs-page-label", jobState.total ? first + "–" + last + " of " + formatNumber.format(jobState.total) : "No jobs");
+        document.getElementById("jobs-previous-page").disabled = jobState.page <= 1;
+        document.getElementById("jobs-next-page").disabled = last >= jobState.total;
+      } catch (cause) {
+        if (seq !== jobState.loadSeq) return;
+        showError(cause instanceof Error ? cause.message : "Extraction jobs could not be loaded.");
+      } finally {
+        if (seq === jobState.loadSeq) view.removeAttribute("aria-busy");
+      }
+    }
+    async function retrySingleJob(jobId, button) {
+      if (!jobId) return;
+      if (button) button.disabled = true;
+      try {
+        const response = await fetch("/admin/api/jobs/" + encodeURIComponent(jobId) + "/retry", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: "{}"
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error?.message || "Job retry failed.");
+        await refresh();
+        showNotice("Extraction job queued for retry.");
+      } catch (cause) {
+        showError(cause instanceof Error ? cause.message : "Job retry failed.");
+      } finally {
+        if (button) button.disabled = false;
+      }
+    }
     async function refresh() {
       clearError();
       await loadOverview();
       await loadClaims();
+      if (claimState.view === "operations" || jobState.loaded) await loadJobs();
     }
     async function adminMutation(path, method, payload, options) {
       const actionSeq = claimState.openSeq;
@@ -1034,6 +1265,7 @@ export const DASHBOARD_SCRIPT = `
       }
       return data;
     }
+    document.getElementById("approve-claim").addEventListener("click", openApproveDrawer);
     document.getElementById("edit-claim").addEventListener("click", openEditDrawer);
     document.getElementById("add-tag").addEventListener("click", openAddTagDrawer);
     document.getElementById("retract-claim").addEventListener("click", openRetractDrawer);
@@ -1069,6 +1301,97 @@ export const DASHBOARD_SCRIPT = `
         loadClaims();
       }
     });
+    for (const selectId of ["job-status", "job-project"]) {
+      document.getElementById(selectId).addEventListener("change", () => {
+        jobState.page = 1;
+        loadJobs();
+      });
+    }
+    document.getElementById("jobs-previous-page").addEventListener("click", () => {
+      if (jobState.page > 1) {
+        jobState.page -= 1;
+        loadJobs();
+      }
+    });
+    document.getElementById("jobs-next-page").addEventListener("click", () => {
+      if (jobState.page * jobState.pageSize < jobState.total) {
+        jobState.page += 1;
+        loadJobs();
+      }
+    });
+    document.getElementById("reset-breaker").addEventListener("click", () => {
+      document.getElementById("reset-breaker-confirm").hidden = false;
+    });
+    document.getElementById("cancel-reset-breaker").addEventListener("click", () => {
+      document.getElementById("reset-breaker-confirm").hidden = true;
+    });
+    document.getElementById("confirm-reset-breaker").addEventListener("click", async () => {
+      const button = document.getElementById("confirm-reset-breaker");
+      button.disabled = true;
+      try {
+        const response = await fetch("/admin/api/breaker/reset", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: "{}"
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error?.message || "Breaker reset failed.");
+        document.getElementById("reset-breaker-confirm").hidden = true;
+        if (data.llm_breaker) renderOpsBreaker(data.llm_breaker);
+        await refresh();
+        showNotice("LLM circuit breaker reset.");
+      } catch (cause) {
+        showError(cause instanceof Error ? cause.message : "Breaker reset failed.");
+      } finally {
+        button.disabled = false;
+      }
+    });
+    document.getElementById("retry-dead-jobs").addEventListener("click", () => {
+      const limit = Number(document.getElementById("retry-dead-limit").value);
+      if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
+        showError("Retry limit must be an integer between 1 and 50.");
+        return;
+      }
+      clearError();
+      const includeFailed = document.getElementById("retry-include-failed").checked;
+      const projectId = document.getElementById("job-project").value;
+      const scopeLabel = projectId ? " in project " + projectId : " across all projects";
+      const kindLabel = includeFailed ? "dead or failed" : "dead";
+      setText("retry-dead-confirm-text", "Requeue up to " + limit + " " + kindLabel + " extraction jobs" + scopeLabel + "?");
+      document.getElementById("retry-dead-confirm").hidden = false;
+    });
+    document.getElementById("cancel-retry-dead").addEventListener("click", () => {
+      document.getElementById("retry-dead-confirm").hidden = true;
+    });
+    document.getElementById("confirm-retry-dead").addEventListener("click", async () => {
+      const limit = Number(document.getElementById("retry-dead-limit").value);
+      if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
+        showError("Retry limit must be an integer between 1 and 50.");
+        return;
+      }
+      const includeFailed = document.getElementById("retry-include-failed").checked;
+      const projectId = document.getElementById("job-project").value || null;
+      const button = document.getElementById("confirm-retry-dead");
+      button.disabled = true;
+      try {
+        const response = await fetch("/admin/api/jobs/retry-dead", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ limit, project_id: projectId, include_failed: includeFailed })
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error?.message || "Batch retry failed.");
+        document.getElementById("retry-dead-confirm").hidden = true;
+        await refresh();
+        showNotice("Queued " + formatNumber.format(data.retried ?? 0) + " extraction job(s) for retry.");
+      } catch (cause) {
+        showError(cause instanceof Error ? cause.message : "Batch retry failed.");
+      } finally {
+        button.disabled = false;
+      }
+    });
     document.getElementById("refresh").addEventListener("click", refresh);
     document.addEventListener("click", (event) => {
       const target = event.target;
@@ -1076,6 +1399,15 @@ export const DASHBOARD_SCRIPT = `
       const tab = target.closest("[role=tab][data-view]");
       if (tab) {
         setView(tab.dataset.view);
+        return;
+      }
+      if (target.closest(".open-operations")) {
+        setView("operations", true);
+        return;
+      }
+      const retryJobButton = target.closest(".retry-job");
+      if (retryJobButton) {
+        retrySingleJob(retryJobButton.dataset.jobId, retryJobButton);
         return;
       }
       const projectAction = target.closest(".view-project-claims");

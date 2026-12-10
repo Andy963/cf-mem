@@ -1,7 +1,7 @@
 import type { D1Database } from "@cloudflare/workers-types";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Env } from "../src/env";
-import { classifyBreakerFailure, withBreaker } from "../src/memory/llm-breaker";
+import { classifyBreakerFailure, resetBreakerState, withBreaker } from "../src/memory/llm-breaker";
 
 interface BreakerSnapshot {
   consecutive_failures: number;
@@ -49,6 +49,15 @@ function createDatabase(initial: Partial<BreakerSnapshot> = {}): {
                 }
                 state.consecutive_failures = nextFailures;
                 state.last_error = String(failure);
+                state.updated_at = Math.max(state.updated_at + 1, Number(updatedAt));
+                return { meta: { changes: 1 } };
+              }
+
+              if (sql.includes("INSERT INTO llm_breaker_state")) {
+                const [updatedAt] = values;
+                state.consecutive_failures = 0;
+                state.open_until_at = null;
+                state.last_error = null;
                 state.updated_at = Math.max(state.updated_at + 1, Number(updatedAt));
                 return { meta: { changes: 1 } };
               }
@@ -226,5 +235,30 @@ describe("withBreaker", () => {
     expect(state.consecutive_failures).toBe(3);
     expect(state.open_until_at).toBe(1_600_000);
     expect(state.last_error).toBe("config_http_400");
+  });
+
+  it("resets an open breaker atomically and advances updated_at monotonically", async () => {
+    const { db, state } = createDatabase({
+      consecutive_failures: 5,
+      open_until_at: 2_000_000,
+      last_error: "config_http_400",
+      updated_at: 1_500_000,
+    });
+
+    const snapshot = await resetBreakerState(db, 1_000_000);
+
+    expect(snapshot).toEqual({
+      consecutive_failures: 0,
+      open_until_at: null,
+      is_open: false,
+      last_error: null,
+      updated_at: 1_500_001,
+    });
+    expect(state).toEqual({
+      consecutive_failures: 0,
+      open_until_at: null,
+      last_error: null,
+      updated_at: 1_500_001,
+    });
   });
 });

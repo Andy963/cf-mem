@@ -48,6 +48,7 @@ export const DASHBOARD_STYLES = `
     .panel { margin-top: 20px; overflow: hidden; }
     .panel-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 18px 20px; border-bottom: 1px solid var(--border); }
     .panel-heading h2, .panel-heading h3 { margin: 0; font-size: 16px; }
+    .panel-heading-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
     .status-pill { display: inline-flex; align-items: center; padding: 4px 10px; border: 1px solid #486477; border-radius: 999px; color: #bdd0dd; background: #1a2533; font-size: 12px; font-weight: 680; white-space: nowrap; }
     .status-pill.healthy { color: #a8ead7; border-color: #327562; background: #123b34; }
     .status-pill.warning { color: var(--warning); border-color: #765b35; background: var(--warning-strong); }
@@ -66,6 +67,7 @@ export const DASHBOARD_STYLES = `
     tbody tr:hover { background: rgba(110, 210, 188, .035); }
     .claims-table { min-width: 1080px; }
     .project-table { min-width: 720px; }
+    .jobs-table { min-width: 920px; }
     .empty-state { padding: 30px 20px; color: var(--muted); text-align: center; }
     .filters { display: grid; grid-template-columns: minmax(220px, 1.5fr) repeat(4, minmax(140px, .7fr)) auto; gap: 12px; padding: 16px 20px; border-bottom: 1px solid var(--border); }
     input, select, textarea { width: 100%; min-height: 40px; padding: 8px 10px; color: #edf3fa; border: 1px solid var(--border-strong); border-radius: 8px; background: #161f2a; }
@@ -84,6 +86,11 @@ export const DASHBOARD_STYLES = `
     .badge.retracted { color: var(--danger); border-color: #7b4646; background: #3a2227; }
     .badge.superseded { color: #d3bdff; border-color: #604e83; background: #2b253d; }
     .badge.proposed { color: var(--warning); border-color: #765b35; background: var(--warning-strong); }
+    .badge.completed { color: #a8ead7; border-color: #327562; background: #123b34; }
+    .badge.pending { color: #9fc8df; border-color: #355264; background: #14222f; }
+    .badge.processing { color: #d3bdff; border-color: #604e83; background: #2b253d; }
+    .badge.failed { color: var(--warning); border-color: #765b35; background: var(--warning-strong); }
+    .badge.dead { color: var(--danger); border-color: #7b4646; background: #3a2227; }
     .label-stack { display: flex; flex-wrap: wrap; gap: 5px; }
     .tag { margin: 0; padding: 3px 8px; color: #b9cef9; background: #243251; font-size: 12px; }
     button.tag { cursor: pointer; }
@@ -100,9 +107,21 @@ export const DASHBOARD_STYLES = `
     .link-action:hover { color: #bff6e9; background: #153a37; }
     .pager { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 14px 20px; border-top: 1px solid var(--border); color: var(--muted); font-size: 13px; }
     .pager-controls { display: flex; gap: 8px; }
-    .claim-cards { display: none; padding: 12px; }
-    .claim-card { padding: 15px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-soft); }
-    .claim-card + .claim-card { margin-top: 10px; }
+    .claim-cards, .job-cards { display: none; padding: 12px; }
+    .claim-card, .job-card { padding: 15px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-soft); }
+    .claim-card + .claim-card, .job-card + .job-card { margin-top: 10px; }
+    .ops-breaker-body { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px; padding: 18px 20px; }
+    .ops-breaker-meta { min-width: 0; color: var(--muted); font-size: 14px; overflow-wrap: anywhere; }
+    .ops-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 20px; border-bottom: 1px solid var(--border); }
+    .ops-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+    .ops-filters select { width: auto; min-width: 160px; }
+    .ops-batch-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+    .ops-batch-controls label { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 13px; }
+    .inline-number { width: 76px; min-height: 36px; padding: 6px 8px; }
+    .checkbox-label input[type="checkbox"] { width: auto; min-height: auto; margin: 0; }
+    .ops-confirm-row { padding: 0 20px 16px; }
+    .job-id { font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; color: #dce7f2; overflow-wrap: anywhere; }
+    .job-error { color: var(--danger); font-size: 12px; overflow-wrap: anywhere; max-width: 380px; }
     .claim-card .claim-button { font-size: 15px; }
     .claim-card-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 14px; }
     .claim-card-section { min-width: 0; }
@@ -146,7 +165,7 @@ export const DASHBOARD_STYLES = `
     .inline-field label { color: var(--muted); font-size: 12px; font-weight: 680; }
     .inline-field textarea.code-input { font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; }
     .inline-form-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-    .field-error { margin: 0; color: var(--danger); font-size: 12px; font-weight: 640; }
+    .inline-form .field-error, .field-error { margin: 0; color: var(--danger); font-size: 12px; font-weight: 640; }
     #claim-detail { flex: 1 1 auto; min-height: 0; max-height: calc(100dvh - 86px); overflow-y: auto; padding: 18px; }
     .detail-section + .detail-section { margin-top: 16px; }
     .detail-section { padding: 16px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-soft); }
@@ -179,6 +198,10 @@ export const DASHBOARD_STYLES = `
       .active-filters { padding: 10px 14px; }
       .claims-table-wrap { display: none; }
       .claim-cards { display: block; }
+      .jobs-table-wrap { display: none; }
+      .job-cards { display: block; }
+      .ops-toolbar, .ops-filters, .ops-batch-controls { align-items: stretch; flex-direction: column; }
+      .ops-filters select { width: 100%; }
       .claim-card-grid { grid-template-columns: 1fr; }
       .claim-card-footer { align-items: flex-start; flex-direction: column; }
       .pager { align-items: flex-start; flex-direction: column; padding: 14px; }

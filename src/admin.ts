@@ -16,6 +16,7 @@ import {
 import { rawMemoryRetentionDays } from "./memory/retention";
 import { DASHBOARD_HTML } from "./admin/ui";
 import { reconcileClaimVectorNow } from "./memory/claim-reconciliation";
+import { resetBreakerState } from "./memory/llm-breaker";
 import { cleanupOrphanSegmentVectors } from "./memory/segment-reconciliation";
 import { adminAccessConfigured, verifyAdminAccess, type AdminIdentity } from "./admin-access";
 import { readBoolEnv } from "./utils";
@@ -100,6 +101,55 @@ export interface AdminRuntimeConfig {
 const CLAIM_STATUSES = ["active", "superseded", "retracted", "proposed"] as const;
 const CLAIM_TYPES = ["preference", "instruction", "decision", "profile"] as const;
 const CLAIM_PAGE_SIZE = 25;
+const JOB_STATUSES = ["pending", "processing", "completed", "failed", "dead"] as const;
+const JOB_PAGE_SIZE = 25;
+const DEFAULT_RETRY_DEAD_LIMIT = 20;
+const MAX_RETRY_DEAD_LIMIT = 50;
+
+class AdminRequestError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "AdminRequestError";
+    this.status = status;
+  }
+}
+
+interface StoredExtractionJobRow {
+  id: string;
+  project_id: string;
+  source_app: string;
+  workspace_id: string | null;
+  status: string;
+  attempt_count: number;
+  last_error: string | null;
+  next_attempt_at: number;
+  created_at: number;
+  updated_at: number;
+  evidence_segment_id: string;
+  evidence_segment_ids_json: string | null;
+}
+
+export interface AdminExtractionJob {
+  id: string;
+  project_id: string;
+  source_app: string;
+  workspace_id: string | null;
+  status: string;
+  attempt_count: number;
+  last_error: string | null;
+  next_attempt_at: number;
+  created_at: number;
+  updated_at: number;
+  evidence_count: number;
+}
+
+interface JobListFilters {
+  page: number;
+  projectId: string | null;
+  status: (typeof JOB_STATUSES)[number] | null;
+}
 
 interface AdminClaimRow {
   id: string;
@@ -155,7 +205,9 @@ interface ClaimListFilters {
 
 function requireSameOrigin(request: Request): void {
   const origin = request.headers.get("Origin");
-  if (!origin || origin !== new URL(request.url).origin) throw new Error("Cross-origin admin writes are not allowed");
+  if (!origin || origin !== new URL(request.url).origin) {
+    throw new AdminRequestError(403, "Cross-origin admin writes are not allowed");
+  }
 }
 
 function optionalReason(value: unknown): string | null {
@@ -178,7 +230,7 @@ function claimAuditStatement(
   env: Env,
   claim: Pick<StoredClaimRow, "id" | "project_id">,
   actorEmail: string,
-  action: "edit" | "retract" | "tag_add" | "tag_remove" | "delete",
+  action: "edit" | "retract" | "tag_add" | "tag_remove" | "delete" | "approve",
   reason: string | null,
   before: unknown,
   after: unknown,
@@ -261,6 +313,68 @@ async function updateAdminClaim(env: Env, actorEmail: string, claimId: string, b
       .bind(normalizedText, valueJson, claim.id, claim.project_id, mutationToken),
     claimAuditStatement(env, claim, actorEmail, "edit", reason, before, after, mutationAt, mutationToken),
   ]);
+  if (results[0].meta.changes === 0) return;
+  await reconcileClaimVectorNow(env, claim.project_id, claim.id);
+}
+
+async function approveAdminClaim(env: Env, actorEmail: string, claimId: string, body: unknown): Promise<void> {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new AdminRequestError(400, "Request body must be an object");
+  }
+  const reason = optionalReason((body as Record<string, unknown>).reason);
+  const claim = await requireAdminClaim(env, claimId);
+  if (claim.status !== "proposed") {
+    throw new AdminRequestError(409, "Only proposed claims can be approved");
+  }
+  const conflict = await env.DB.prepare(
+    `SELECT id FROM memory_claims
+     WHERE project_id = ?
+       AND scope_kind = ?
+       AND scope_id = ?
+       AND category = ?
+       AND type = ?
+       AND subject = ?
+       AND memory_key = ?
+       AND COALESCE(workspace_id, '') = COALESCE(?, '')
+       AND status = 'active'
+       AND id != ?
+     LIMIT 1`,
+  ).bind(
+    claim.project_id,
+    claim.scope_kind,
+    claim.scope_id,
+    claim.category,
+    claim.type,
+    claim.subject,
+    claim.memory_key,
+    claim.workspace_id,
+    claim.id,
+  ).first<{ id: string }>();
+  if (conflict) {
+    throw new AdminRequestError(409, "An active claim with the same identity already exists");
+  }
+  const before = { ...claimAuditSnapshot(claim), provenance: claim.provenance };
+  const mutationAt = Date.now();
+  const mutationToken = crypto.randomUUID();
+  const after = { ...before, status: "active", provenance: "user_confirmed", updated_at: mutationAt };
+  let results: D1Result[];
+  try {
+    results = await env.DB.batch([
+      env.DB.prepare(
+        "UPDATE memory_claims SET mutation_token = ?, updated_at = ? WHERE id = ? AND project_id = ? AND status = 'proposed' AND mutation_token IS ?",
+      ).bind(mutationToken, mutationAt, claim.id, claim.project_id, claim.mutation_token),
+      env.DB.prepare(
+        "UPDATE memory_claims SET status = 'active', provenance = 'user_confirmed' WHERE id = ? AND project_id = ? AND mutation_token = ?",
+      ).bind(claim.id, claim.project_id, mutationToken),
+      claimAuditStatement(env, claim, actorEmail, "approve", reason, before, after, mutationAt, mutationToken),
+    ]);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (/UNIQUE constraint failed/i.test(message)) {
+      throw new AdminRequestError(409, "An active claim with the same identity already exists");
+    }
+    throw error;
+  }
   if (results[0].meta.changes === 0) return;
   await reconcileClaimVectorNow(env, claim.project_id, claim.id);
 }
@@ -670,6 +784,187 @@ async function getAdminClaimDetail(env: Env, claimId: string): Promise<{ claim: 
   return { claim, evidence: evidence.results, tags: tags.results.map((row) => row.tag), audit: audit.results };
 }
 
+function countEvidenceSegments(row: Pick<StoredExtractionJobRow, "evidence_segment_id" | "evidence_segment_ids_json">): number {
+  if (row.evidence_segment_ids_json) {
+    try {
+      const parsed = JSON.parse(row.evidence_segment_ids_json);
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed.length;
+    } catch {
+      // Fall back to the single primary evidence segment id below.
+    }
+  }
+  return row.evidence_segment_id ? 1 : 0;
+}
+
+function parseJobListFilters(url: URL): JobListFilters {
+  const rawPage = url.searchParams.get("page");
+  const page = rawPage === null ? 1 : Number(rawPage);
+  if (!Number.isInteger(page) || page < 1 || page > 10_000) {
+    throw new AdminRequestError(400, "page must be a positive integer");
+  }
+  const projectId = url.searchParams.get("project_id")?.trim() || null;
+  if (projectId && projectId.length > 128) {
+    throw new AdminRequestError(400, "project_id is too long");
+  }
+  const rawStatus = url.searchParams.get("status")?.trim() || null;
+  if (rawStatus && !(JOB_STATUSES as readonly string[]).includes(rawStatus)) {
+    throw new AdminRequestError(400, "status is invalid");
+  }
+  return {
+    page,
+    projectId,
+    status: rawStatus as (typeof JOB_STATUSES)[number] | null,
+  };
+}
+
+async function listAdminJobs(
+  env: Env,
+  filters: JobListFilters,
+): Promise<{ page: number; page_size: number; total: number; jobs: AdminExtractionJob[] }> {
+  const where = ["1 = 1"];
+  const bindings: Array<string | number> = [];
+  if (filters.projectId) {
+    where.push("project_id = ?");
+    bindings.push(filters.projectId);
+  }
+  if (filters.status) {
+    where.push("status = ?");
+    bindings.push(filters.status);
+  }
+  const whereClause = where.join(" AND ");
+  const [count, rows] = await Promise.all([
+    queryFirstOptional<{ total: number }>(
+      env.DB.prepare(`SELECT COUNT(*) AS total FROM profile_extraction_jobs WHERE ${whereClause}`).bind(...bindings),
+    ),
+    queryAllOptional<StoredExtractionJobRow>(
+      env.DB.prepare(
+        `SELECT id, project_id, source_app, workspace_id, status, attempt_count, last_error, next_attempt_at, created_at, updated_at, evidence_segment_id, evidence_segment_ids_json
+         FROM profile_extraction_jobs
+         WHERE ${whereClause}
+         ORDER BY updated_at DESC, id DESC
+         LIMIT ? OFFSET ?`,
+      ).bind(...bindings, JOB_PAGE_SIZE, (filters.page - 1) * JOB_PAGE_SIZE),
+    ),
+  ]);
+  const jobs: AdminExtractionJob[] = rows.map((row) => ({
+    id: row.id,
+    project_id: row.project_id,
+    source_app: row.source_app,
+    workspace_id: row.workspace_id ?? null,
+    status: row.status,
+    attempt_count: Number(row.attempt_count ?? 0),
+    last_error: row.last_error ?? null,
+    next_attempt_at: Number(row.next_attempt_at ?? 0),
+    created_at: Number(row.created_at ?? 0),
+    updated_at: Number(row.updated_at ?? 0),
+    evidence_count: countEvidenceSegments(row),
+  }));
+  return { page: filters.page, page_size: JOB_PAGE_SIZE, total: Number(count?.total ?? 0), jobs };
+}
+
+async function retryAdminJob(env: Env, jobId: string): Promise<{ id: string; status: "pending" }> {
+  const existing = await env.DB.prepare(
+    "SELECT id, status FROM profile_extraction_jobs WHERE id = ?",
+  ).bind(jobId).first<{ id: string; status: string }>();
+  if (!existing) {
+    throw new AdminRequestError(404, "Extraction job not found");
+  }
+  if (existing.status !== "failed" && existing.status !== "dead") {
+    throw new AdminRequestError(409, "Only failed or dead jobs can be retried");
+  }
+  const now = Date.now();
+  const result = await env.DB.prepare(
+    `UPDATE profile_extraction_jobs
+     SET status = 'pending',
+         attempt_count = 0,
+         last_error = NULL,
+         lease_token = NULL,
+         lease_expires_at = NULL,
+         next_attempt_at = ?,
+         updated_at = ?
+     WHERE id = ? AND status IN ('failed', 'dead')`,
+  ).bind(now, now, jobId).run();
+  if (Number(result.meta?.changes ?? 0) === 0) {
+    throw new AdminRequestError(409, "Extraction job is no longer eligible for retry");
+  }
+  return { id: jobId, status: "pending" };
+}
+
+async function retryDeadAdminJobs(env: Env, body: unknown): Promise<{ retried: number }> {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new AdminRequestError(400, "Request body must be an object");
+  }
+  const input = body as Record<string, unknown>;
+  let limit = DEFAULT_RETRY_DEAD_LIMIT;
+  if (input.limit !== undefined && input.limit !== null) {
+    if (typeof input.limit !== "number" || !Number.isInteger(input.limit) || input.limit < 1 || input.limit > MAX_RETRY_DEAD_LIMIT) {
+      throw new AdminRequestError(400, `limit must be an integer between 1 and ${MAX_RETRY_DEAD_LIMIT}`);
+    }
+    limit = input.limit;
+  }
+  let projectId: string | null = null;
+  if (input.project_id !== undefined && input.project_id !== null) {
+    if (typeof input.project_id !== "string") {
+      throw new AdminRequestError(400, "project_id must be a string");
+    }
+    const trimmed = input.project_id.trim();
+    if (trimmed.length > 128) throw new AdminRequestError(400, "project_id is too long");
+    projectId = trimmed || null;
+  }
+  let since: number | null = null;
+  if (input.since !== undefined && input.since !== null) {
+    if (typeof input.since !== "number" || !Number.isInteger(input.since) || input.since < 0) {
+      throw new AdminRequestError(400, "since must be a non-negative integer timestamp");
+    }
+    since = input.since;
+  }
+  let includeFailed = false;
+  if (input.include_failed !== undefined && input.include_failed !== null) {
+    if (typeof input.include_failed !== "boolean") {
+      throw new AdminRequestError(400, "include_failed must be a boolean");
+    }
+    includeFailed = input.include_failed;
+  }
+
+  const statusCondition = includeFailed ? "status IN ('dead', 'failed')" : "status = 'dead'";
+  const where = [statusCondition];
+  const bindings: Array<string | number> = [];
+  if (projectId) {
+    where.push("project_id = ?");
+    bindings.push(projectId);
+  }
+  if (since !== null) {
+    where.push("updated_at >= ?");
+    bindings.push(since);
+  }
+
+  // Select newest-updated failed/dead jobs first up to the bounded limit, then
+  // re-apply the status predicate on UPDATE so concurrent transitions are safe.
+  const selected = await env.DB.prepare(
+    `SELECT id FROM profile_extraction_jobs
+     WHERE ${where.join(" AND ")}
+     ORDER BY updated_at DESC, id DESC
+     LIMIT ?`,
+  ).bind(...bindings, limit).all<{ id: string }>();
+  const ids = selected.results.map((row) => row.id);
+  if (ids.length === 0) return { retried: 0 };
+
+  const now = Date.now();
+  const placeholders = ids.map(() => "?").join(",");
+  const updated = await env.DB.prepare(
+    `UPDATE profile_extraction_jobs
+     SET status = 'pending',
+         attempt_count = 0,
+         last_error = NULL,
+         lease_token = NULL,
+         lease_expires_at = NULL,
+         next_attempt_at = ?,
+         updated_at = ?
+     WHERE id IN (${placeholders}) AND ${statusCondition}`,
+  ).bind(now, now, ...ids).run();
+  return { retried: Number(updated.meta?.changes ?? 0) };
+}
+
 function dashboardResponse(): Response {
   return new Response(DASHBOARD_HTML, {
     headers: {
@@ -712,7 +1007,7 @@ export async function handleAdminRequest(request: Request, env: Env): Promise<Re
       return jsonResponse(env, { error: { message } }, { status });
     }
   }
-  const detailMatch = url.pathname.match(/^\/admin\/api\/claims\/([^/]+)(?:\/(retract|tags)(?:\/([^/]+))?)?$/);
+  const detailMatch = url.pathname.match(/^\/admin\/api\/claims\/([^/]+)(?:\/(retract|approve|tags)(?:\/([^/]+))?)?$/);
   if (detailMatch && method !== "GET") {
     let claimId: string;
     try {
@@ -729,8 +1024,9 @@ export async function handleAdminRequest(request: Request, env: Env): Promise<Re
         await deleteAdminClaim(env, admin.email, claimId, body);
         return jsonResponse(env, { ok: true, deleted: true }, { headers: { "Cache-Control": "no-store" } });
       }
-      else if (method === "POST" && detailMatch[2] === "retract") await retractAdminClaim(env, admin.email, claimId, body);
-      else if (method === "POST" && detailMatch[2] === "tags") {
+      else if (method === "POST" && detailMatch[2] === "retract" && !detailMatch[3]) await retractAdminClaim(env, admin.email, claimId, body);
+      else if (method === "POST" && detailMatch[2] === "approve" && !detailMatch[3]) await approveAdminClaim(env, admin.email, claimId, body);
+      else if (method === "POST" && detailMatch[2] === "tags" && !detailMatch[3]) {
         const tag = body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>).tag : null;
         if (typeof tag !== "string") {
           throw new Error("tag is required");
@@ -746,12 +1042,83 @@ export async function handleAdminRequest(request: Request, env: Env): Promise<Re
         await mutateAdminTag(env, admin.email, claimId, tag, false, body);
       } else return textResponse(env, "Method Not Allowed", { status: 405 });
       const detail = await getAdminClaimDetail(env, claimId);
-      return detail ? jsonResponse(env, { ok: true, ...detail }) : jsonResponse(env, { error: { message: "Claim not found" } }, { status: 404 });
+      return detail
+        ? jsonResponse(env, { ok: true, ...detail }, { headers: { "Cache-Control": "no-store" } })
+        : jsonResponse(env, { error: { message: "Claim not found" } }, { status: 404 });
     } catch (error) {
       const message = error instanceof Error ? error.message : "Unable to update claim";
-      const status = message === "Claim not found" ? 404 : 400;
+      const status = error instanceof AdminRequestError
+        ? error.status
+        : message === "Claim not found"
+          ? 404
+          : 400;
       if (status === 400) console.warn(`[admin] claim update rejected: ${message}`);
       return jsonResponse(env, { error: { message } }, { status });
+    }
+  }
+  if (method === "GET" && url.pathname === "/admin/api/jobs") {
+    try {
+      return jsonResponse(env, { ok: true, ...(await listAdminJobs(env, parseJobListFilters(url))) }, { headers: { "Cache-Control": "no-store" } });
+    } catch (error) {
+      if (error instanceof AdminRequestError) {
+        return jsonResponse(env, { error: { message: error.message } }, { status: error.status });
+      }
+      console.error(`[admin] jobs list failed: ${error instanceof Error ? error.message : String(error)}`);
+      return jsonResponse(env, { error: { message: "Unable to load extraction jobs" } }, { status: 502 });
+    }
+  }
+  if (method === "POST" && url.pathname === "/admin/api/jobs/retry-dead") {
+    try {
+      requireSameOrigin(request);
+      let body: unknown;
+      try {
+        body = await parseJson(request);
+      } catch (error) {
+        throw new AdminRequestError(400, error instanceof Error ? error.message : "Invalid request body");
+      }
+      const result = await retryDeadAdminJobs(env, body);
+      return jsonResponse(env, { ok: true, ...result }, { headers: { "Cache-Control": "no-store" } });
+    } catch (error) {
+      if (error instanceof AdminRequestError) {
+        return jsonResponse(env, { error: { message: error.message } }, { status: error.status });
+      }
+      console.error(`[admin] batch job retry failed: ${error instanceof Error ? error.message : String(error)}`);
+      return jsonResponse(env, { error: { message: "Unable to retry extraction jobs" } }, { status: 502 });
+    }
+  }
+  const jobRetryMatch = url.pathname.match(/^\/admin\/api\/jobs\/([^/]+)\/retry$/);
+  if (jobRetryMatch) {
+    if (method !== "POST") return textResponse(env, "Method Not Allowed", { status: 405 });
+    let jobId: string;
+    try {
+      jobId = decodeURIComponent(jobRetryMatch[1]);
+    } catch {
+      return jsonResponse(env, { error: { message: "Invalid job id" } }, { status: 400 });
+    }
+    if (!jobId) return jsonResponse(env, { error: { message: "Invalid job id" } }, { status: 400 });
+    try {
+      requireSameOrigin(request);
+      const result = await retryAdminJob(env, jobId);
+      return jsonResponse(env, { ok: true, ...result }, { headers: { "Cache-Control": "no-store" } });
+    } catch (error) {
+      if (error instanceof AdminRequestError) {
+        return jsonResponse(env, { error: { message: error.message } }, { status: error.status });
+      }
+      console.error(`[admin] job retry failed: ${error instanceof Error ? error.message : String(error)}`);
+      return jsonResponse(env, { error: { message: "Unable to retry extraction job" } }, { status: 502 });
+    }
+  }
+  if (method === "POST" && url.pathname === "/admin/api/breaker/reset") {
+    try {
+      requireSameOrigin(request);
+      const breaker = await resetBreakerState(env.DB);
+      return jsonResponse(env, { ok: true, llm_breaker: breaker }, { headers: { "Cache-Control": "no-store" } });
+    } catch (error) {
+      if (error instanceof AdminRequestError) {
+        return jsonResponse(env, { error: { message: error.message } }, { status: error.status });
+      }
+      console.error(`[admin] breaker reset failed: ${error instanceof Error ? error.message : String(error)}`);
+      return jsonResponse(env, { error: { message: "Unable to reset LLM breaker" } }, { status: 502 });
     }
   }
   if (method === "POST" && url.pathname === "/admin/api/vector/orphans/cleanup") {
