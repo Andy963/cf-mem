@@ -27,7 +27,10 @@ interface RecordedStatement {
   values: unknown[];
 }
 
-function createDatabase(rows: StoredClaimRow[]): { db: D1Database; statements: RecordedStatement[] } {
+function createDatabase(
+  rows: StoredClaimRow[],
+  pendingVectorJobClaimIds: string[] = [],
+): { db: D1Database; statements: RecordedStatement[] } {
   const statements: RecordedStatement[] = [];
   const db = {
     prepare(sql: string) {
@@ -38,6 +41,9 @@ function createDatabase(rows: StoredClaimRow[]): { db: D1Database; statements: R
           statement.values = values;
           return {
             async all() {
+              if (sql.includes("FROM memory_claim_vector_jobs")) {
+                return { results: pendingVectorJobClaimIds.map((claim_id) => ({ claim_id })) };
+              }
               return { results: rows };
             },
             async first() {
@@ -190,5 +196,51 @@ describe("resolveSemanticDuplicate cross-type matching", () => {
     expect(action.match.id).toBe(existing.id);
     expect(action.meta.provider).toBe("llm");
     expect(action.meta.verdict).toBe("update");
+  });
+
+  it("skips re-embedding old non-topK claims while re-embedding pending-job and recently updated claims", async () => {
+    const now = Date.now();
+    const oldIndexedClaim = createRuleClaim({
+      id: "claim-old-indexed",
+      canonical_text: "Old already-indexed rule.",
+      updated_at: now - 10 * 60_000,
+    });
+    const pendingJobClaim = createRuleClaim({
+      id: "claim-pending-job",
+      canonical_text: "Pending outbox rule.",
+      updated_at: now - 5 * 60_000,
+    });
+    const recentVisibleClaim = createRuleClaim({
+      id: "claim-recent-window",
+      canonical_text: "Recently written rule.",
+      updated_at: now - 5_000,
+    });
+
+    const { db } = createDatabase([oldIndexedClaim, pendingJobClaim, recentVisibleClaim], ["claim-pending-job"]);
+    const env = createEnv(db);
+    mocks.findVectorizedClaimMatches.mockResolvedValue([]);
+    mocks.embedTexts
+      .mockResolvedValueOnce([[1, 0]])
+      .mockResolvedValueOnce([[0, 1], [1, 0]]);
+
+    const action = await resolveSemanticDuplicate(
+      env,
+      db,
+      "project-1",
+      createIncomingClaim({
+        canonicalText: "Recently written rule.",
+        value: "always",
+      }),
+      readDedupConfig(env),
+    );
+
+    expect(mocks.embedTexts).toHaveBeenCalledTimes(2);
+    expect(mocks.embedTexts.mock.calls[1]?.[1]).toEqual([
+      "Pending outbox rule.",
+      "Recently written rule.",
+    ]);
+    expect(action.kind).toBe("reinforce");
+    if (action.kind !== "reinforce") return;
+    expect(action.match.id).toBe("claim-recent-window");
   });
 });

@@ -29,6 +29,7 @@ import {
   isTrivialPrompt,
 } from "./claims";
 import { findVectorizedClaimMatches } from "./claim-index";
+import { reconcileClaimVectorNow } from "./claim-reconciliation";
 import {
   ClaimDedupLockBusyError,
   isSemanticScopeSnapshotCurrent,
@@ -135,6 +136,7 @@ async function requireClaim(db: D1Database, projectId: string, claimId: string):
 interface ClaimCreateResult {
   claim: StoredClaimRow;
   supersededClaim: StoredClaimRow | null;
+  vectorSyncNeeded: boolean;
 }
 
 class ClaimDedupPlanStaleError extends Error {
@@ -183,15 +185,15 @@ async function createClaim(
         if (isSameValue(current)) {
           // Inferred claims must never mutate an active claim. Keep the
           // existing active row authoritative until explicit confirmation.
-          if (claim.provenance === "model_inferred") return { claim: current, supersededClaim: null };
+          if (claim.provenance === "model_inferred") return { claim: current, supersededClaim: null, vectorSyncNeeded: false };
           await reinforceClaim(db, projectScope.projectId, current.id, claim.confidence, now);
           await insertClaimEvidence(db, projectScope.projectId, current.id, claim.evidenceSegmentIds, "supports", now);
-          return { claim: await requireClaim(db, projectScope.projectId, current.id), supersededClaim: null };
+          return { claim: await requireClaim(db, projectScope.projectId, current.id), supersededClaim: null, vectorSyncNeeded: false };
         }
         if (claim.provenance !== "model_inferred" && (claim.category === "rule" || claim.category === "tool_insight")) {
           await replaceActiveClaim(db, projectScope.projectId, current.id, claimId, claim, now);
           supersededClaim = current;
-          return { claim: await requireClaim(db, projectScope.projectId, claimId), supersededClaim };
+          return { claim: await requireClaim(db, projectScope.projectId, claimId), supersededClaim, vectorSyncNeeded: true };
         }
         throw new ClaimSchemaError("An active claim already exists for this canonical key; use reinforce, supersede, or retract");
       } else if (claim.provenance === "model_inferred") {
@@ -220,12 +222,12 @@ async function createClaim(
         if (semantic.kind === "reinforce") {
           await reinforceClaim(db, projectScope.projectId, semantic.match.id, claim.confidence, now);
           await insertClaimEvidence(db, projectScope.projectId, semantic.match.id, claim.evidenceSegmentIds, "supports", now);
-          return { claim: await requireClaim(db, projectScope.projectId, semantic.match.id), supersededClaim: null };
+          return { claim: await requireClaim(db, projectScope.projectId, semantic.match.id), supersededClaim: null, vectorSyncNeeded: false };
         }
         if (semantic.kind === "replace") {
           await replaceActiveClaim(db, projectScope.projectId, semantic.match.id, claimId, claim, now);
           supersededClaim = semantic.match;
-          return { claim: await requireClaim(db, projectScope.projectId, claimId), supersededClaim };
+          return { claim: await requireClaim(db, projectScope.projectId, claimId), supersededClaim, vectorSyncNeeded: true };
         }
         await insertClaimWithEvidence(db, projectScope.projectId, claimId, claim, "active", now);
       }
@@ -236,13 +238,13 @@ async function createClaim(
       if (isSameValue(current)) {
         await reinforceClaim(db, projectScope.projectId, current.id, claim.confidence, now);
         await insertClaimEvidence(db, projectScope.projectId, current.id, claim.evidenceSegmentIds, "supports", now);
-        return { claim: await requireClaim(db, projectScope.projectId, current.id), supersededClaim: null };
+        return { claim: await requireClaim(db, projectScope.projectId, current.id), supersededClaim: null, vectorSyncNeeded: false };
       }
       await replaceActiveClaim(db, projectScope.projectId, current.id, claimId, claim, now);
       supersededClaim = current;
     }
 
-    return { claim: await requireClaim(db, projectScope.projectId, claimId), supersededClaim };
+    return { claim: await requireClaim(db, projectScope.projectId, claimId), supersededClaim, vectorSyncNeeded: true };
   };
 
   // Semantic work runs before the lease. The lease only protects the final D1
@@ -278,6 +280,12 @@ export async function mutateClaim(
   const db = env.DB;
   if (request.operation === "create" || request.operation === "supersede") {
     const result = await createClaim(env, db, projectScope, request.claim, request.operation);
+    if (result.vectorSyncNeeded) {
+      await reconcileClaimVectorNow(env, projectScope.projectId, result.claim.id);
+      if (result.supersededClaim) {
+        await reconcileClaimVectorNow(env, projectScope.projectId, result.supersededClaim.id);
+      }
+    }
     const evidence = await fetchEvidenceByClaimIds(db, projectScope.projectId, [result.claim.id]);
     return toClaimResponse(result.claim, evidence.get(result.claim.id));
   }
@@ -302,6 +310,7 @@ export async function mutateClaim(
     await insertClaimEvidence(db, projectScope.projectId, claim.id, request.evidenceSegmentIds, "supports", now);
   } else {
     await retractClaim(db, projectScope.projectId, claim.id, now);
+    await reconcileClaimVectorNow(env, projectScope.projectId, claim.id);
   }
 
   const updated = await requireClaim(db, projectScope.projectId, claim.id);
@@ -416,12 +425,20 @@ async function loadSemanticContextClaims(
   const topK = Math.min(Math.max(Math.trunc(request.limit), 1), 5);
 
   const matchesById = new Map<string, SemanticContextMatch>();
-  const matches = await findVectorizedClaimMatches(env, {
-    projectId: projectScope.projectId,
-    vector: queryVector,
-    topK,
-    filter,
-  });
+  let matches: Array<{ id: string; score: number }>;
+  try {
+    matches = await findVectorizedClaimMatches(env, {
+      projectId: projectScope.projectId,
+      vector: queryVector,
+      topK,
+      filter,
+    });
+  } catch (error) {
+    console.warn(
+      `[claims] semantic vector lookup failed for project ${projectScope.projectId}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return [];
+  }
   if (matches.length === 0) return [];
 
   const claimsById = await fetchClaimsByIds(env.DB, projectScope.projectId, matches.map((match) => match.id));
